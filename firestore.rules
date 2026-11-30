@@ -1,0 +1,500 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Reusable Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Zero-DB-read verified root admin check for list queries (Pillar 8 cost optimization & email spoofing guard)
+    function isRootAdmin() {
+      return isVerified() && request.auth.token.email == 'tamannakalia745@gmail.com';
+    }
+
+    function isAdmin() {
+      return isRootAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isArtisan() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/artisans/$(request.auth.uid)) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ARTISAN')
+      );
+    }
+
+    // Validation Blueprints (Pillar 2)
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'phone', 'role', 'district',
+          'artisanId', 'studentCreatorId', 'studioName', 'craftId', 'village',
+          'accountStatus', 'authProvider', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 24)) &&
+        (!('district' in data) || (data.district is string && data.district.size() <= 80)) &&
+        (!('artisanId' in data) || isValidId(data.artisanId)) &&
+        (!('studentCreatorId' in data) || isValidId(data.studentCreatorId)) &&
+        (!('studioName' in data) || (data.studioName is string && data.studioName.size() <= 140)) &&
+        (!('craftId' in data) || isValidId(data.craftId)) &&
+        (!('village' in data) || (data.village is string && data.village.size() <= 80)) &&
+        (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED']) &&
+        (!('authProvider' in data) || data.authProvider in ['password', 'google', 'credentials']) &&
+        data.role in ['BUYER', 'ARTISAN', 'STUDENT', 'ADMIN'] &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidArtisan(data, artisanId) {
+      return data.keys().hasAll(['artisanId', 'uid', 'studioName', 'craftSpecialty', 'district', 'verified', 'createdAt']) &&
+        data.keys().hasOnly([
+          'artisanId', 'uid', 'name', 'studioName', 'craftId', 'craftSpecialty',
+          'district', 'village', 'experienceYears', 'bio', 'image', 'verified',
+          'isDemo', 'accountStatus', 'availabilityStatus', 'typicalTurnaroundDays',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.artisanId == artisanId &&
+        isValidId(data.artisanId) &&
+        isValidId(data.uid) &&
+        (!('name' in data) || (data.name is string && data.name.size() >= 2 && data.name.size() <= 120)) &&
+        data.studioName is string && data.studioName.size() >= 2 && data.studioName.size() <= 140 &&
+        (!('craftId' in data) || isValidId(data.craftId)) &&
+        data.craftSpecialty is string && data.craftSpecialty.size() >= 2 && data.craftSpecialty.size() <= 100 &&
+        data.district is string && data.district.size() >= 2 && data.district.size() <= 80 &&
+        (!('village' in data) || (data.village is string && data.village.size() <= 80)) &&
+        (!('experienceYears' in data) || (data.experienceYears is int && data.experienceYears >= 0 && data.experienceYears <= 100)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 1500)) &&
+        (!('image' in data) || (data.image is string && data.image.size() <= 500)) &&
+        data.verified is bool &&
+        (!('isDemo' in data) || data.isDemo is bool) &&
+        (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED']) &&
+        (!('availabilityStatus' in data) || data.availabilityStatus in ['Available', 'Limited Slots', 'Busy', 'Unavailable']) &&
+        (!('typicalTurnaroundDays' in data) || (data.typicalTurnaroundDays is int && data.typicalTurnaroundDays >= 1 && data.typicalTurnaroundDays <= 180)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidStudentProfile(data, studentId) {
+      return data.keys().hasAll(['studentId', 'uid', 'fullName', 'college', 'district', 'createdAt']) &&
+        data.keys().hasOnly([
+          'studentId', 'uid', 'fullName', 'college', 'department', 'yearOfStudy',
+          'district', 'craftFocus', 'bio', 'story', 'accountStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.studentId == studentId &&
+        isValidId(data.studentId) &&
+        isValidId(data.uid) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        data.college is string && data.college.size() >= 2 && data.college.size() <= 140 &&
+        (!('department' in data) || (data.department is string && data.department.size() <= 120)) &&
+        (!('yearOfStudy' in data) || (data.yearOfStudy is string && data.yearOfStudy.size() <= 40)) &&
+        data.district is string && data.district.size() >= 2 && data.district.size() <= 80 &&
+        (!('craftFocus' in data) || (data.craftFocus is string && data.craftFocus.size() <= 140)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 800)) &&
+        (!('story' in data) || (data.story is string && data.story.size() <= 1200)) &&
+        (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED']) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCraft(data, craftId) {
+      return data.keys().hasAll(['craftId', 'name', 'district', 'craftType', 'summary', 'verifiedHeritage', 'createdAt']) &&
+        data.keys().hasOnly(['craftId', 'name', 'district', 'craftType', 'material', 'summary', 'primaryImageUrl', 'imageUrls', 'verifiedHeritage', 'createdAt', 'updatedAt']) &&
+        data.craftId == craftId &&
+        isValidId(data.craftId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.district is string && data.district.size() >= 2 && data.district.size() <= 80 &&
+        data.craftType is string && data.craftType.size() >= 2 && data.craftType.size() <= 80 &&
+        (!('material' in data) || (data.material is string && data.material.size() <= 120)) &&
+        data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 2000 &&
+        (!('primaryImageUrl' in data) || (data.primaryImageUrl is string && data.primaryImageUrl.size() <= 500)) &&
+        (!('imageUrls' in data) || (data.imageUrls is list && data.imageUrls.size() >= 1 && data.imageUrls.size() <= 24 && data.imageUrls[0] is string && data.imageUrls[0].size() <= 500)) &&
+        data.verifiedHeritage is bool &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll(['productId', 'title', 'price', 'category', 'craftId', 'artisanId', 'artisanUid', 'stock', 'approvalStatus', 'createdAt']) &&
+        data.keys().hasOnly(['productId', 'title', 'description', 'price', 'category', 'craftId', 'artisanId', 'artisanUid', 'district', 'primaryImageUrl', 'imageUrls', 'stock', 'customizable', 'approvalStatus', 'featured', 'createdAt', 'updatedAt']) &&
+        data.productId == productId &&
+        isValidId(data.productId) &&
+        isValidId(data.craftId) &&
+        isValidId(data.artisanId) &&
+        isValidId(data.artisanUid) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 2500)) &&
+        data.price is number && data.price > 0 && data.price <= 500000 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 80 &&
+        (!('district' in data) || (data.district is string && data.district.size() <= 80)) &&
+        (!('primaryImageUrl' in data) || (data.primaryImageUrl is string && data.primaryImageUrl.size() <= 500)) &&
+        (!('imageUrls' in data) || (data.imageUrls is list && data.imageUrls.size() >= 1 && data.imageUrls.size() <= 24 && data.imageUrls[0] is string && data.imageUrls[0].size() <= 500)) &&
+        data.stock is int && data.stock >= 0 && data.stock <= 10000 &&
+        (!('customizable' in data) || data.customizable is bool) &&
+        data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED'] &&
+        (!('featured' in data) || data.featured is bool) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidOrder(data, orderId) {
+      return data.keys().hasAll(['orderId', 'buyerId', 'artisanUid', 'totalAmount', 'status', 'itemCount', 'isDemoCheckout', 'createdAt']) &&
+        data.keys().hasOnly(['orderId', 'buyerId', 'artisanUid', 'totalAmount', 'status', 'shippingCity', 'itemCount', 'isDemoCheckout', 'createdAt', 'updatedAt']) &&
+        data.orderId == orderId &&
+        isValidId(data.orderId) &&
+        isValidId(data.buyerId) &&
+        isValidId(data.artisanUid) &&
+        data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 1000000 &&
+        data.status in ['Placed', 'Accepted', 'Crafting', 'Shipped', 'Delivered', 'Cancelled'] &&
+        (!('shippingCity' in data) || (data.shippingCity is string && data.shippingCity.size() <= 120)) &&
+        data.itemCount is int && data.itemCount >= 1 && data.itemCount <= 100 &&
+        data.isDemoCheckout is bool &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCustomization(data, customizationId) {
+      return data.keys().hasAll(['customizationId', 'userId', 'productType', 'artStyle', 'colorCombination', 'placement', 'finalPrice', 'createdAt']) &&
+        data.keys().hasOnly(['customizationId', 'userId', 'productType', 'artStyle', 'colorCombination', 'placement', 'finalPrice', 'createdAt', 'updatedAt']) &&
+        data.customizationId == customizationId &&
+        isValidId(data.customizationId) &&
+        isValidId(data.userId) &&
+        data.productType is string && data.productType.size() >= 2 && data.productType.size() <= 80 &&
+        data.artStyle is string && data.artStyle.size() >= 2 && data.artStyle.size() <= 100 &&
+        data.colorCombination is string && data.colorCombination.size() >= 2 && data.colorCombination.size() <= 100 &&
+        data.placement is string && data.placement.size() >= 2 && data.placement.size() <= 100 &&
+        data.finalPrice is number && data.finalPrice > 0 && data.finalPrice <= 500000 &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidWishlist(data, wishlistId) {
+      return data.keys().hasAll(['wishlistId', 'userId', 'productId', 'createdAt']) &&
+        data.keys().hasOnly(['wishlistId', 'userId', 'productId', 'createdAt']) &&
+        data.wishlistId == wishlistId &&
+        isValidId(data.wishlistId) &&
+        isValidId(data.userId) &&
+        isValidId(data.productId) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidReview(data, reviewId) {
+      return data.keys().hasAll(['reviewId', 'productId', 'userId', 'authorName', 'rating', 'comment', 'createdAt']) &&
+        data.keys().hasOnly(['reviewId', 'productId', 'userId', 'authorName', 'rating', 'comment', 'createdAt']) &&
+        data.reviewId == reviewId &&
+        isValidId(data.reviewId) &&
+        isValidId(data.productId) &&
+        isValidId(data.userId) &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.comment is string && data.comment.size() >= 2 && data.comment.size() <= 1000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidComplaint(data, complaintId) {
+      return data.keys().hasAll(['complaintId', 'userId', 'subject', 'message', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['complaintId', 'userId', 'subject', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        data.complaintId == complaintId &&
+        isValidId(data.complaintId) &&
+        isValidId(data.userId) &&
+        data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 160 &&
+        data.message is string && data.message.size() >= 5 && data.message.size() <= 2000 &&
+        data.status in ['OPEN', 'IN_REVIEW', 'RESOLVED'] &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCraftPassport(data, passportId) {
+      return data.keys().hasAll(['passportId', 'craftId', 'craftName', 'originDistrict', 'recordType', 'createdAt']) &&
+        data.keys().hasOnly(['passportId', 'craftId', 'craftName', 'originDistrict', 'recordType', 'createdAt']) &&
+        data.passportId == passportId &&
+        isValidId(data.passportId) &&
+        isValidId(data.craftId) &&
+        data.craftName is string && data.craftName.size() >= 2 && data.craftName.size() <= 120 &&
+        data.originDistrict is string && data.originDistrict.size() >= 2 && data.originDistrict.size() <= 80 &&
+        data.recordType in ['VERIFIED_HERITAGE', 'DEMONSTRATION_RECORD'] &&
+        data.createdAt is timestamp;
+    }
+
+    // Connection validation document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 1. Users (Permanent Firebase UID profiles; PII strictly isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isRootAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isValidUser(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        (
+          (
+            isOwner(userId) &&
+            incoming().role in ['BUYER', 'STUDENT'] &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'ACTIVE')
+          ) ||
+          isAdmin()
+        );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming(), userId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'district', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // 2. Admins lookup collection
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isRootAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // 3. Artisans (Public discovery profiles; created by Admin only; PII stored strictly in users/{uid})
+    match /artisans/{artisanId} {
+      allow get: if isValidId(artisanId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(artisanId) && isValidArtisan(incoming(), artisanId) &&
+        incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(artisanId) && isValidArtisan(incoming(), artisanId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().uid == existing().uid &&
+            existing().uid == request.auth.uid &&
+            incoming().verified == existing().verified &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'studioName', 'bio', 'district', 'village',
+              'availabilityStatus', 'typicalTurnaroundDays', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(artisanId);
+    }
+
+    // 4. Student Creator Profiles (Public Campus Collective showcase; PII isolated in users/{uid})
+    match /student_profiles/{studentId} {
+      allow get: if isValidId(studentId);
+      allow list: if true;
+      allow create: if isSignedIn() && isValidId(studentId) && isValidStudentProfile(incoming(), studentId) &&
+        incoming().createdAt == request.time &&
+        (
+          incoming().uid == request.auth.uid ||
+          isAdmin()
+        );
+      allow update: if isSignedIn() && isValidId(studentId) && isValidStudentProfile(incoming(), studentId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().uid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'college', 'department', 'yearOfStudy',
+              'craftFocus', 'bio', 'story', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(studentId);
+    }
+
+    // 5. Crafts (Public Odisha heritage directory)
+    match /crafts/{craftId} {
+      allow get: if isValidId(craftId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(craftId) && isValidCraft(incoming(), craftId) &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(craftId) && isValidCraft(incoming(), craftId) &&
+        incoming().createdAt == existing().createdAt &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+      allow delete: if isAdmin() && isValidId(craftId);
+    }
+
+    // 6. Products (Public approved catalog; artisan manages own listings)
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (
+        existing().approvalStatus == 'APPROVED' ||
+        (isSignedIn() && existing().artisanUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if existing().approvalStatus == 'APPROVED' ||
+        (isSignedIn() && existing().artisanUid == request.auth.uid) ||
+        isRootAdmin();
+      allow create: if isSignedIn() && isValidId(productId) && isValidProduct(incoming(), productId) &&
+        incoming().createdAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isArtisan() &&
+            incoming().artisanUid == request.auth.uid &&
+            incoming().approvalStatus == 'PENDING' &&
+            (!('featured' in incoming()) || incoming().featured == false)
+          )
+        );
+      allow update: if isSignedIn() && isValidId(productId) && isValidProduct(incoming(), productId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().artisanUid == existing().artisanUid &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().artisanUid == request.auth.uid &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'price', 'stock', 'customizable', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(productId) && (
+        isAdmin() ||
+        existing().artisanUid == request.auth.uid
+      );
+    }
+
+    // 7. Orders (Scoped strictly to Buyer, Assigned Artisan, or Admin; terminal state locked)
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        existing().buyerId == request.auth.uid ||
+        existing().artisanUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().buyerId == request.auth.uid ||
+        existing().artisanUid == request.auth.uid ||
+        isRootAdmin()
+      );
+      allow create: if isSignedIn() && isValidId(orderId) && isValidOrder(incoming(), orderId) &&
+        incoming().buyerId == request.auth.uid &&
+        incoming().status == 'Placed' &&
+        incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(orderId) && isValidOrder(incoming(), orderId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().buyerId == existing().buyerId &&
+        incoming().artisanUid == existing().artisanUid &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status != 'Delivered' &&
+            existing().status != 'Cancelled' &&
+            existing().artisanUid == request.auth.uid &&
+            incoming().status in ['Accepted', 'Crafting', 'Shipped', 'Delivered'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            existing().status == 'Placed' &&
+            existing().buyerId == request.auth.uid &&
+            incoming().status == 'Cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // 8. Customizations (Strictly owner-scoped)
+    match /customizations/{customizationId} {
+      allow get: if isSignedIn() && isValidId(customizationId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isRootAdmin());
+      allow create: if isSignedIn() && isValidId(customizationId) && isValidCustomization(incoming(), customizationId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(customizationId) && isValidCustomization(incoming(), customizationId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['productType', 'artStyle', 'colorCombination', 'placement', 'finalPrice', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(customizationId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 9. Wishlists (Strictly owner-scoped)
+    match /wishlists/{wishlistId} {
+      allow get: if isSignedIn() && isValidId(wishlistId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isRootAdmin());
+      allow create: if isSignedIn() && isValidId(wishlistId) && isValidWishlist(incoming(), wishlistId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(wishlistId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 10. Reviews (Public read, authenticated author create/delete)
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if true;
+      allow create: if isSignedIn() && isValidId(reviewId) && isValidReview(incoming(), reviewId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(reviewId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 11. Complaints (Strictly owner or admin)
+    match /complaints/{complaintId} {
+      allow get: if isSignedIn() && isValidId(complaintId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isRootAdmin());
+      allow create: if isSignedIn() && isValidId(complaintId) && isValidComplaint(incoming(), complaintId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'OPEN' &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(complaintId) && isValidComplaint(incoming(), complaintId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(complaintId);
+    }
+
+    // 12. Craft Passports (Public KALA-PASSPORT registry; admin-managed)
+    match /craft_passports/{passportId} {
+      allow get: if isValidId(passportId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(passportId) && isValidCraftPassport(incoming(), passportId) &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(passportId) && isValidCraftPassport(incoming(), passportId) &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(passportId);
+    }
+  }
+}

@@ -1,0 +1,309 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Mayurbhanj Editorial Visual System: Deep Forest Green, Muted Terracotta, Soft Neutral, Subtle Warm Gold */
+  --color-forest: #1B3B2F;
+  --color-forest-dark: #132A21;
+  --color-forest-soft: #2A5444;
+  --color-terracotta: #B85A3F;
+  --color-terracotta-dark: #97462F;
+  --color-gold: #C8A253;
+  --color-canvas: #F8F7F4;
+  --color-surface: #FFFFFF;
+  --color-stone: #F1EFEA;
+  --color-ink: #1C2420;
+  --color-muted: #58635D;
+
+  /* Backwards-compatible aliases mapped smoothly onto the refreshed palette */
+  --color-ivory: #F8F7F4;
+  --color-alabaster: #FFFFFF;
+  --color-parchment: #F1EFEA;
+  --color-maroon: #1B3B2F;
+  --color-earthy: #1B3B2F;
+  --color-charcoal: #1C2420;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #F8F7F4;
+    color: #1C2420;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: #F8F7F4;
+    background-image: radial-gradient(
+      ellipse 78% 46% at 50% 0%,
+      rgba(27, 59, 47, 0.045),
+      transparent 70%
+    );
+  }
+
+  h1, h2, h3, h4, .font-editorial {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #1B3B2F;
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: rgba(27, 59, 47, 0.16);
+    color: #1C2420;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Mayurbhanj geometric hairline divider in Forest Green, Terracotta & Gold */
+.saura-border-line {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(27, 59, 47, 0.42) 0px,
+    rgba(27, 59, 47, 0.42) 6px,
+    transparent 6px,
+    transparent 10px,
+    rgba(200, 162, 83, 0.6) 10px,
+    rgba(200, 162, 83, 0.6) 12px,
+    transparent 12px,
+    transparent 16px,
+    rgba(184, 90, 63, 0.42) 16px,
+    rgba(184, 90, 63, 0.42) 20px,
+    transparent 20px,
+    transparent 24px
+  );
+  height: 2px;
+}
+
+/* Clean neutral architectural gallery card surface */
+.atelier-surface {
+  background-color: #FFFFFF;
+  border: 1px solid rgba(27, 59, 47, 0.11);
+  box-shadow: 0 1px 2px rgba(27, 59, 47, 0.03), 0 10px 26px -14px rgba(27, 59, 47, 0.1);
+}
+
+/* Splash Screen compositor-only animations */
+@keyframes splashFadeUp {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splashEmblemReveal {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes splashProgressFill {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes splashSlowSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes splashTriptychReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(18px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-splash-fade-up {
+  animation: splashFadeUp 750ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-splash-emblem {
+  animation: splashEmblemReveal 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-splash-triptych {
+  animation: splashTriptychReveal 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-splash-spin {
+  animation: splashSlowSpin 28s linear infinite;
+}
+
+.animate-splash-progress {
+  transform-origin: left center;
+  animation: splashProgressFill 3200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Rupantara Editorial Leaflet Map Overrides */
+.rupantara-craft-marker {
+  background: transparent;
+  border: none;
+}
+
+.rupantara-leaflet-popup .leaflet-popup-content-wrapper {
+  border-radius: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid rgba(27, 59, 47, 0.2);
+  box-shadow: 0 12px 28px -10px rgba(28, 36, 32, 0.28);
+  background: #ffffff;
+  color: #1c2420;
+}
+
+.rupantara-leaflet-popup .leaflet-popup-content {
+  margin: 0;
+  width: 248px !important;
+}
+
+.rupantara-leaflet-popup .leaflet-popup-tip {
+  background: #ffffff;
+  border: 1px solid rgba(27, 59, 47, 0.16);
+}
+
+.rupantara-leaflet-popup .leaflet-popup-close-button {
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  line-height: 22px;
+  background: rgba(16, 35, 28, 0.78);
+  color: #f8f7f4 !important;
+  font-size: 16px;
+  font-weight: 500;
+  text-align: center;
+}
+
+.rupantara-leaflet-popup .leaflet-popup-close-button:hover {
+  background: #1b3b2f;
+}
+
+.rupantara-popup-card {
+  font-family: var(--font-sans);
+}
+
+.rupantara-popup-img-wrap {
+  width: 100%;
+  height: 112px;
+  background: #f1efea;
+  overflow: hidden;
+}
+
+.rupantara-popup-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rupantara-popup-body {
+  padding: 11px 12px 12px;
+}
+
+.rupantara-popup-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 3px;
+}
+
+.rupantara-popup-title {
+  font-family: var(--font-serif);
+  font-size: 18px;
+  line-height: 1.2;
+  color: #1c2420;
+  margin: 0 0 5px;
+}
+
+.rupantara-popup-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #58635d;
+  margin: 0 0 7px;
+}
+
+.rupantara-popup-artisan {
+  font-size: 10.5px;
+  color: #1b3b2f;
+  font-weight: 600;
+  padding-top: 6px;
+  border-top: 1px solid rgba(27, 59, 47, 0.1);
+}
+
+.rupantara-marker-tooltip,
+.rupantara-boundary-tooltip {
+  background: rgba(27, 59, 47, 0.94);
+  color: #f8f7f4;
+  border: 1px solid rgba(200, 162, 83, 0.45);
+  border-radius: 0;
+  padding: 3px 8px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  box-shadow: 0 4px 12px rgba(28, 36, 32, 0.22);
+}
+
+.rupantara-marker-tooltip::before,
+.rupantara-boundary-tooltip::before {
+  border-top-color: rgba(27, 59, 47, 0.94);
+}
+
+.leaflet-container .leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.88);
+  color: #58635d;
+  font-size: 10px;
+  font-family: var(--font-sans);
+  padding: 2px 7px;
+}
+
+.leaflet-container .leaflet-control-attribution a {
+  color: #1b3b2f;
+  text-decoration: underline;
+}
+

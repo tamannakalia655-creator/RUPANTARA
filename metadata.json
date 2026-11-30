@@ -1,0 +1,6 @@
+{
+  "name": "RUPANTARA – From Walls to Wardrobes",
+  "description": "AI-powered Cultural Commerce & Customization Platform bringing Odisha's traditional tribal art, Saura paintings, terracotta, and indigenous crafts into modern fashion and lifestyle.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

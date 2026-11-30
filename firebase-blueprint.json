@@ -1,0 +1,259 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Permanent authenticated user profile and authoritative role stored at users/{uid}, with PII strictly isolated to owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "role": { "type": "string", "enum": ["BUYER", "ARTISAN", "STUDENT", "ADMIN"] },
+        "district": { "type": "string", "maxLength": 80 },
+        "artisanId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCreatorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studioName": { "type": "string", "maxLength": 140 },
+        "craftId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "village": { "type": "string", "maxLength": 80 },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "authProvider": { "type": "string", "enum": ["password", "google", "credentials"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "role", "createdAt"]
+    },
+    "Artisan": {
+      "title": "Artisan",
+      "description": "Publicly discoverable artisan studio profile linked to Mayurbhanj & Odisha crafts (no private email/phone PII).",
+      "type": "object",
+      "properties": {
+        "artisanId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "studioName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "craftId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "craftSpecialty": { "type": "string", "maxLength": 100 },
+        "district": { "type": "string", "maxLength": 80 },
+        "village": { "type": "string", "maxLength": 80 },
+        "experienceYears": { "type": "integer" },
+        "bio": { "type": "string", "maxLength": 1500 },
+        "image": { "type": "string", "maxLength": 500 },
+        "verified": { "type": "boolean" },
+        "isDemo": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "availabilityStatus": { "type": "string", "enum": ["Available", "Limited Slots", "Busy", "Unavailable"] },
+        "typicalTurnaroundDays": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["artisanId", "uid", "studioName", "craftSpecialty", "district", "verified", "createdAt"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Publicly discoverable student creator profile for Rupantara Campus Collective (no private email/phone PII).",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "college": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "department": { "type": "string", "maxLength": 120 },
+        "yearOfStudy": { "type": "string", "maxLength": 40 },
+        "district": { "type": "string", "maxLength": 80 },
+        "craftFocus": { "type": "string", "maxLength": 140 },
+        "bio": { "type": "string", "maxLength": 800 },
+        "story": { "type": "string", "maxLength": 1200 },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "uid", "fullName", "college", "district", "createdAt"]
+    },
+    "Craft": {
+      "title": "Craft",
+      "description": "Documented Odisha traditional art or craft heritage entry.",
+      "type": "object",
+      "properties": {
+        "craftId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "district": { "type": "string", "maxLength": 80 },
+        "craftType": { "type": "string", "maxLength": 80 },
+        "material": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "primaryImageUrl": { "type": "string", "maxLength": 500 },
+        "imageUrls": { "type": "array", "description": "Additive collection of up to 24 saved craft image references" },
+        "verifiedHeritage": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["craftId", "name", "district", "craftType", "summary", "verifiedHeritage", "createdAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Cultural commerce product listing associated with an Odisha craft and artisan.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2500 },
+        "price": { "type": "number" },
+        "category": { "type": "string", "maxLength": 80 },
+        "craftId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artisanId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artisanUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "district": { "type": "string", "maxLength": 80 },
+        "primaryImageUrl": { "type": "string", "maxLength": 500 },
+        "imageUrls": { "type": "array", "description": "Additive collection of up to 24 saved product image references" },
+        "stock": { "type": "integer" },
+        "customizable": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "featured": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "title", "price", "category", "craftId", "artisanId", "artisanUid", "stock", "approvalStatus", "createdAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Order preserving product, artisan, buyer, customization, and tracking status.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artisanUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Placed", "Accepted", "Crafting", "Shipped", "Delivered", "Cancelled"] },
+        "shippingCity": { "type": "string", "maxLength": 120 },
+        "itemCount": { "type": "integer" },
+        "isDemoCheckout": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "buyerId", "artisanUid", "totalAmount", "status", "itemCount", "isDemoCheckout", "createdAt"]
+    },
+    "Customization": {
+      "title": "Customization",
+      "description": "Saved buyer product customization configuration from the RUPANTARA Studio.",
+      "type": "object",
+      "properties": {
+        "customizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productType": { "type": "string", "maxLength": 80 },
+        "artStyle": { "type": "string", "maxLength": 100 },
+        "colorCombination": { "type": "string", "maxLength": 100 },
+        "placement": { "type": "string", "maxLength": 100 },
+        "finalPrice": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customizationId", "userId", "productType", "artStyle", "colorCombination", "placement", "finalPrice", "createdAt"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "Buyer wishlist entry referencing a product.",
+      "type": "object",
+      "properties": {
+        "wishlistId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["wishlistId", "userId", "productId", "createdAt"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Customer review for a marketplace product.",
+      "type": "object",
+      "properties": {
+        "reviewId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "rating": { "type": "integer" },
+        "comment": { "type": "string", "minLength": 2, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reviewId", "productId", "userId", "authorName", "rating", "comment", "createdAt"]
+    },
+    "Complaint": {
+      "title": "Complaint",
+      "description": "Buyer support ticket or complaint reviewed by administrators.",
+      "type": "object",
+      "properties": {
+        "complaintId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["OPEN", "IN_REVIEW", "RESOLVED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["complaintId", "userId", "subject", "message", "status", "createdAt"]
+    },
+    "CraftPassport": {
+      "title": "CraftPassport",
+      "description": "KALA-PASSPORT digital cultural provenance record for Odisha crafts.",
+      "type": "object",
+      "properties": {
+        "passportId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "craftId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "craftName": { "type": "string", "maxLength": 120 },
+        "originDistrict": { "type": "string", "maxLength": 80 },
+        "recordType": { "type": "string", "enum": ["VERIFIED_HERITAGE", "DEMONSTRATION_RECORD"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["passportId", "craftId", "craftName", "originDistrict", "recordType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Permanent private user profiles and authoritative roles keyed by Firebase UID (owner or admin read/write only; role escalation blocked)."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Admin-managed lookup collection identifying authorized administrators."
+    },
+    "/artisans/{artisanId}": {
+      "schema": { "$ref": "#/entities/Artisan" },
+      "description": "Public artisan studio profiles provisioned by administrators (PII isolated in users/{uid})."
+    },
+    "/student_profiles/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Public student creator showcase profiles for Rupantara Campus Collective (PII isolated in users/{uid})."
+    },
+    "/crafts/{craftId}": {
+      "schema": { "$ref": "#/entities/Craft" },
+      "description": "Public Odisha heritage craft catalog managed by administrators."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Marketplace listings created by artisans and approved by administrators."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Buyer orders visible only to the buyer, the assigned artisan, or administrators."
+    },
+    "/customizations/{customizationId}": {
+      "schema": { "$ref": "#/entities/Customization" },
+      "description": "Saved RUPANTARA studio customization designs private to the owning buyer."
+    },
+    "/wishlists/{wishlistId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "Buyer wishlist entries private to the owning user."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Publicly readable product reviews writable only by authenticated buyers."
+    },
+    "/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/Complaint" },
+      "description": "Support complaints accessible only to the submitting buyer and administrators."
+    },
+    "/craft_passports/{passportId}": {
+      "schema": { "$ref": "#/entities/CraftPassport" },
+      "description": "KALA-PASSPORT provenance records readable publicly and managed by administrators."
+    }
+  }
+}
