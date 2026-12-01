@@ -102,9 +102,11 @@ export function AuthPage() {
     setErrorMsg('');
     try {
       const authed = await loginWithGoogle();
-      navigate(redirectTo && authed.role === 'BUYER' ? redirectTo : roleRedirectPath(authed.role), {
-        replace: true,
-      });
+      if (authed?.role) {
+        navigate(redirectTo && authed.role === 'BUYER' ? redirectTo : roleRedirectPath(authed.role), {
+          replace: true,
+        });
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Google Sign-In did not complete.');
     }

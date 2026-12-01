@@ -21,6 +21,21 @@ import {
   transcribeAudioWithGemini,
 } from './src/server/geminiAudioService.ts';
 import {
+  checkSupabaseSchemaHealth,
+  deleteProductInSupabase,
+  fetchPublicDataFromSupabase,
+  getSupabaseRootAdminEmail,
+  isServerSupabaseConfigured,
+  provisionArtisanInSupabase,
+  upsertCraftInSupabase,
+  upsertCustomizationRequestInSupabase,
+  upsertOrderInSupabase,
+  upsertProductInSupabase,
+  upsertSavedCustomizationInSupabase,
+  upsertStudentProjectInSupabase,
+  verifySupabaseAccessToken,
+} from './src/server/supabase.ts';
+import {
   CRAFTPULSE_ANALYTICS,
   SEED_ARTISANS,
   SEED_COMPLAINTS,
@@ -1219,6 +1234,8 @@ app.post('/api/craftloop/projects', requireAuth, (req: AuthedRequest, res) => {
   if (!Array.isArray(store.craftLoopProjects)) store.craftLoopProjects = [];
   store.craftLoopProjects.unshift(project);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertStudentProjectInSupabase(project, user.id, sbToken || undefined);
   res.status(201).json({ project, projects: store.craftLoopProjects });
 });
 
@@ -2151,6 +2168,211 @@ async function handleFirebaseSessionSync(req: Request, res: Response) {
 app.post('/api/auth/firebase-sync', handleFirebaseSessionSync);
 app.post('/api/auth/firebase-session', handleFirebaseSessionSync);
 
+app.get('/api/supabase/status', async (_req, res) => {
+  const health = await checkSupabaseSchemaHealth();
+  res.json(health);
+});
+
+app.post('/api/auth/supabase-session', async (req, res) => {
+  const accessToken = String(req.body?.accessToken || '').trim();
+  if (!accessToken || accessToken.length > 8192) {
+    res.status(400).json({ error: 'A valid Supabase access token is required.' });
+    return;
+  }
+  if (!isServerSupabaseConfigured()) {
+    res.status(503).json({
+      error: 'Supabase is not configured on the server. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.',
+    });
+    return;
+  }
+
+  try {
+    const verified = await verifySupabaseAccessToken(accessToken);
+    if (!verified) {
+      res.status(401).json({ error: 'Supabase session could not be verified. Please sign in again.' });
+      return;
+    }
+
+    const sbProfile = verified.profile;
+    const isRootAdmin =
+      verified.emailConfirmed && verified.email === getSupabaseRootAdminEmail();
+    const rawRole = typeof sbProfile?.role === 'string' ? sbProfile.role.toUpperCase() : '';
+    const resolvedRole: UserRole = isRootAdmin
+      ? 'ADMIN'
+      : rawRole === 'ADMIN' || rawRole === 'ARTISAN' || rawRole === 'STUDENT' || rawRole === 'BUYER'
+        ? (rawRole as UserRole)
+        : 'BUYER';
+
+    const resolvedStatus: AccountStatus =
+      sbProfile?.account_status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    if (resolvedStatus === 'SUSPENDED') {
+      res.status(403).json({
+        error: 'This account is currently suspended. Please contact RUPANTARA support.',
+      });
+      return;
+    }
+
+    const resolvedName = String(sbProfile?.full_name || verified.displayName).trim().slice(0, 120);
+    const resolvedPhone = typeof sbProfile?.phone === 'string' ? sbProfile.phone.slice(0, 24) : '';
+    const resolvedDistrict =
+      typeof sbProfile?.district === 'string' && sbProfile.district.trim()
+        ? sbProfile.district.trim().slice(0, 80)
+        : 'Mayurbhanj, Odisha';
+    const resolvedArtisanId =
+      typeof sbProfile?.artisan_id === 'string' && sbProfile.artisan_id.trim()
+        ? sbProfile.artisan_id.trim().slice(0, 128)
+        : resolvedRole === 'ARTISAN'
+          ? `art-${verified.uid.replace(/-/g, '').slice(0, 12)}`
+          : undefined;
+    const resolvedStudentId =
+      typeof sbProfile?.student_creator_id === 'string' && sbProfile.student_creator_id.trim()
+        ? sbProfile.student_creator_id.trim().slice(0, 128)
+        : resolvedRole === 'STUDENT'
+          ? `stu-${verified.uid.replace(/-/g, '').slice(0, 12)}`
+          : undefined;
+    const resolvedCreatedAt =
+      typeof sbProfile?.created_at === 'string' && sbProfile.created_at
+        ? sbProfile.created_at
+        : verified.createdAt;
+
+    let user =
+      store.users.find((u) => u.id === verified.uid) ||
+      store.users.find((u) => u.email.toLowerCase() === verified.email);
+    let storeChanged = false;
+
+    if (!user) {
+      const { hash, salt } = hashPassword(crypto.randomBytes(24).toString('hex'));
+      user = {
+        id: verified.uid,
+        fullName: resolvedName,
+        email: verified.email,
+        phone: resolvedPhone,
+        district: resolvedDistrict,
+        role: resolvedRole,
+        artisanId: resolvedArtisanId,
+        studentCreatorId: resolvedStudentId,
+        authProvider: verified.provider,
+        isDemo: false,
+        accountStatus: resolvedStatus,
+        createdAt: resolvedCreatedAt,
+        passwordHash: hash,
+        passwordSalt: salt,
+      };
+      store.users.unshift(user);
+      storeChanged = true;
+    } else {
+      if (user.id !== verified.uid) {
+        const oldUid = user.id;
+        user.id = verified.uid;
+        if (store.wishlists[oldUid] && !store.wishlists[verified.uid]) {
+          store.wishlists[verified.uid] = store.wishlists[oldUid];
+        }
+        if (store.customizations[oldUid] && !store.customizations[verified.uid]) {
+          store.customizations[verified.uid] = store.customizations[oldUid];
+        }
+      }
+      user.fullName = resolvedName;
+      user.email = verified.email;
+      if (resolvedPhone) user.phone = resolvedPhone;
+      user.district = resolvedDistrict;
+      user.role = resolvedRole;
+      user.accountStatus = resolvedStatus;
+      user.authProvider = verified.provider;
+      if (resolvedArtisanId) user.artisanId = resolvedArtisanId;
+      if (resolvedStudentId) user.studentCreatorId = resolvedStudentId;
+      storeChanged = true;
+    }
+
+    let hydratedArtisan: ArtisanProfile | undefined;
+    if (resolvedRole === 'ARTISAN' && resolvedArtisanId) {
+      let existingArt = store.artisans.find(
+        (a) => a.id === resolvedArtisanId || a.userId === verified.uid
+      );
+      if (!existingArt) {
+        const craft =
+          store.crafts.find((c) => c.id === String(sbProfile?.craft_id || '')) || store.crafts[0];
+        existingArt = {
+          id: resolvedArtisanId,
+          userId: verified.uid,
+          name: resolvedName,
+          studioName: String(sbProfile?.studio_name || resolvedName).slice(0, 140),
+          craftId: craft.id,
+          craftSpecialty: String(sbProfile?.craft_specialty || craft.name).slice(0, 120),
+          district: resolvedDistrict,
+          village: String(sbProfile?.village || `${resolvedDistrict} Craft Cluster`).slice(0, 80),
+          experienceYears: Number(sbProfile?.experience_years || 8),
+          bio: String(sbProfile?.bio || `Registered artisan studio specializing in ${craft.name}.`).slice(0, 1500),
+          story: String(sbProfile?.story || sbProfile?.bio || `Preserving ${craft.name} heritage.`).slice(0, 1500),
+          image: typeof sbProfile?.avatar_url === 'string' && sbProfile.avatar_url ? sbProfile.avatar_url : craft.image,
+          verified: Boolean(sbProfile?.verified ?? true),
+          isDemo: false,
+          email: verified.email,
+          phone: resolvedPhone,
+          accountStatus: resolvedStatus,
+          createdAt: resolvedCreatedAt,
+          availabilityStatus: 'Available',
+          typicalTurnaroundDays: Number(sbProfile?.typical_turnaround_days || 10),
+        };
+        store.artisans.unshift(existingArt);
+        storeChanged = true;
+      }
+      hydratedArtisan = existingArt;
+    }
+
+    let hydratedStudent: StudentCreatorProfile | undefined;
+    if (resolvedRole === 'STUDENT' && resolvedStudentId) {
+      let existingStu = store.studentProfiles.find(
+        (s) => s.id === resolvedStudentId || s.userId === verified.uid
+      );
+      if (!existingStu) {
+        const college = String(sbProfile?.college || 'Mayurbhanj Campus').slice(0, 140);
+        existingStu = {
+          id: resolvedStudentId,
+          userId: verified.uid,
+          fullName: resolvedName,
+          email: verified.email,
+          phone: resolvedPhone,
+          college,
+          department: String(sbProfile?.department || 'Campus Creative Collective').slice(0, 120),
+          yearOfStudy: String(sbProfile?.year_of_study || '2nd Year').slice(0, 40),
+          district: resolvedDistrict,
+          craftFocus: String(sbProfile?.craft_focus || 'Handmade Campus Craft').slice(0, 140),
+          bio: String(sbProfile?.bio || `Student creator from ${college}.`).slice(0, 800),
+          story: String(sbProfile?.story || `Creating handmade campus crafts at ${college}.`).slice(0, 1200),
+          avatar: '/src/assets/images/campus_student_collective_crafts_1795658426760.jpg',
+          joinedAt: resolvedCreatedAt,
+          accountStatus: resolvedStatus,
+          isDemo: false,
+        };
+        store.studentProfiles.unshift(existingStu);
+        storeChanged = true;
+      }
+      hydratedStudent = existingStu;
+    }
+
+    if (storeChanged) {
+      saveStore(store);
+    }
+
+    const token = signToken({
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      artisanId: user.artisanId,
+      studentCreatorId: user.studentCreatorId,
+    });
+    res.json({
+      user: sanitizeUser(user),
+      token,
+      artisanProfile: hydratedArtisan,
+      studentProfile: hydratedStudent,
+      schemaMissing: Boolean(verified.schemaMissing),
+    });
+  } catch {
+    res.status(502).json({ error: 'Unable to verify Supabase session right now.' });
+  }
+});
+
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: sanitizeUser(req.authUser!) });
 });
@@ -2255,6 +2477,14 @@ app.post('/api/buyer/customizations', requireAuth, (req: AuthedRequest, res) => 
     : [saved, ...list];
   store.customizations[uid] = nextList;
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertSavedCustomizationInSupabase(
+    saved,
+    uid,
+    req.authUser!.fullName,
+    req.authUser!.email,
+    sbToken || undefined
+  );
   res.status(201).json({ customization: saved, customizations: nextList });
 });
 
@@ -2447,6 +2677,12 @@ app.post('/api/orders', requireAuth, (req: AuthedRequest, res) => {
   }
 
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  const artisanUserIdsForOrder = [
+    ...artisanIds.map((aid) => findUserIdByArtisanId(aid)),
+    ...studentCreatorIds.map((sid) => findUserIdByStudentId(sid)),
+  ].filter((id): id is string => Boolean(id));
+  void upsertOrderInSupabase(order, artisanUserIdsForOrder, sbToken || undefined);
   res.status(201).json({ order });
 });
 
@@ -2701,6 +2937,12 @@ app.post('/api/customization-requests', optionalAuth, (req: AuthedRequest, res) 
   }
 
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertCustomizationRequestInSupabase(
+    requestRecord,
+    targetArtisanUserId || undefined,
+    sbToken || undefined
+  );
   res.status(201).json({ request: requestRecord });
 });
 
@@ -3445,6 +3687,8 @@ app.post('/api/artisan/products', requireAuth, requireRole('ARTISAN'), (req: Aut
   normalizeProductGallery(newProduct);
   store.products.unshift(newProduct);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertProductInSupabase(newProduct, req.authUser!.id, sbToken || undefined);
   res.status(201).json({ product: newProduct });
 });
 
@@ -3487,6 +3731,8 @@ app.patch('/api/artisan/products/:id', requireAuth, requireRole('ARTISAN'), (req
   }
   invalidateVoiceCacheForItem(prod);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertProductInSupabase(prod, req.authUser!.id, sbToken || undefined);
   res.json({ product: prod });
 });
 
@@ -3497,8 +3743,11 @@ app.delete('/api/artisan/products/:id', requireAuth, requireRole('ARTISAN'), (re
     res.status(404).json({ error: 'Product not found in your studio.' });
     return;
   }
+  const removedId = store.products[idx].id;
   store.products.splice(idx, 1);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void deleteProductInSupabase(removedId, sbToken || undefined);
   res.json({ ok: true });
 });
 
@@ -3737,6 +3986,8 @@ app.post('/api/student/products', requireAuth, requireRole('STUDENT'), (req: Aut
   normalizeProductGallery(newProduct);
   store.products.unshift(newProduct);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertProductInSupabase(newProduct, req.authUser!.id, sbToken || undefined);
   res.status(201).json({ product: newProduct });
 });
 
@@ -3790,6 +4041,8 @@ app.patch('/api/student/products/:id', requireAuth, requireRole('STUDENT'), (req
   }
 
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertProductInSupabase(prod, req.authUser!.id, sbToken || undefined);
   res.json({ product: prod });
 });
 
@@ -3804,8 +4057,11 @@ app.delete('/api/student/products/:id', requireAuth, requireRole('STUDENT'), (re
     res.status(403).json({ error: 'You can only delete your own Student Collection listings.' });
     return;
   }
+  const removedId = store.products[idx].id;
   store.products.splice(idx, 1);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void deleteProductInSupabase(removedId, sbToken || undefined);
   res.json({ ok: true });
 });
 
@@ -4359,13 +4615,103 @@ app.post('/api/admin/artisans', requireAuth, requireRole('ADMIN'), async (req, r
   const bio = String(req.body?.bio || '').trim().slice(0, 1200);
   const phone = String(req.body?.phone || '+91 94370 00000').trim().slice(0, 24);
   const adminFirebaseIdToken = String(req.headers['x-firebase-id-token'] || req.body?.adminFirebaseIdToken || '').trim();
+  const adminSupabaseAccessToken = String(req.headers['x-supabase-access-token'] || '').trim();
 
   if (name.length < 2 || studioName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 6) {
     res.status(400).json({ error: 'Name, studio name, valid email, and password (6+ chars) are required.' });
     return;
   }
+
+  // Primary path when Supabase is configured: provision permanent artisan account in Supabase Auth + profiles
+  // without touching or signing out the admin's active browser session
+  if (isServerSupabaseConfigured()) {
+    const craft = store.crafts.find((c) => c.id === craftId) || store.crafts[0];
+    const experienceYears = Math.max(0, Math.min(100, Math.round(Number(req.body?.experienceYears || 8))));
+    const verified = Boolean(req.body?.verified ?? true);
+    const resolvedVillage = village || `${district} Craft Cluster`;
+    const resolvedBio = bio || `Registered artisan studio specializing in ${craft.name} from ${district}, Odisha.`;
+    const resolvedStory = bio || `Dedicated to preserving ${craft.name} and creating customizable contemporary designs.`;
+
+    const sbResult = await provisionArtisanInSupabase({
+      name,
+      studioName,
+      email,
+      password,
+      district,
+      village: resolvedVillage,
+      craftId: craft.id,
+      craftSpecialty: craft.name,
+      experienceYears,
+      bio: resolvedBio,
+      story: resolvedStory,
+      phone,
+      image: craft.image,
+      verified,
+      adminAccessToken: adminSupabaseAccessToken || undefined,
+    });
+    if (!sbResult.ok || !sbResult.userId || !sbResult.artisanId) {
+      res.status(sbResult.status).json({ error: sbResult.error || 'Could not provision artisan in Supabase.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { hash, salt } = hashPassword(crypto.randomBytes(24).toString('hex'));
+    const newUser: StoredUser = {
+      id: sbResult.userId,
+      fullName: name,
+      email,
+      phone,
+      district,
+      role: 'ARTISAN',
+      artisanId: sbResult.artisanId,
+      authProvider: 'password',
+      isDemo: false,
+      accountStatus: 'ACTIVE',
+      createdAt: nowIso,
+      passwordHash: hash,
+      passwordSalt: salt,
+    };
+    const newArtisan: ArtisanProfile = {
+      id: sbResult.artisanId,
+      userId: sbResult.userId,
+      name,
+      studioName,
+      craftId: craft.id,
+      craftSpecialty: craft.name,
+      district,
+      village: resolvedVillage,
+      experienceYears,
+      bio: resolvedBio,
+      story: resolvedStory,
+      image: craft.image,
+      verified,
+      isDemo: false,
+      email,
+      phone,
+      accountStatus: 'ACTIVE',
+      createdAt: nowIso,
+      availabilityStatus: 'Available',
+      typicalTurnaroundDays: 10,
+    };
+    store.users = [newUser, ...store.users.filter((u) => u.id !== sbResult.userId && u.email !== email)];
+    store.artisans = [newArtisan, ...store.artisans.filter((a) => a.id !== sbResult.artisanId)];
+    invalidateVoiceCacheForItem(craft);
+    saveStore(store);
+
+    res.status(201).json({
+      artisan: newArtisan,
+      user: sanitizeUser(newUser),
+      firebaseUid: sbResult.userId,
+      supabaseUserId: sbResult.userId,
+      firestorePersisted: Boolean(sbResult.profilePersisted),
+      supabasePersisted: Boolean(sbResult.profilePersisted),
+      emailConfirmed: Boolean(sbResult.emailConfirmed),
+    });
+    return;
+  }
+
   if (!firebaseWebApiKey) {
-    res.status(503).json({ error: 'Firebase Authentication is not configured on the server.' });
+    res.status(503).json({ error: 'Authentication provider is not configured on the server.' });
     return;
   }
 
@@ -4559,13 +4905,77 @@ app.post('/api/admin/artisans/:id/credentials', requireAuth, requireRole('ADMIN'
   const adminFirebaseIdToken = String(
     req.headers['x-firebase-id-token'] || req.body?.adminFirebaseIdToken || ''
   ).trim();
+  const adminSupabaseAccessToken = String(req.headers['x-supabase-access-token'] || '').trim();
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 6) {
     res.status(400).json({ error: 'Valid email address and password (6+ chars) are required.' });
     return;
   }
+
+  if (isServerSupabaseConfigured()) {
+    const sbResult = await provisionArtisanInSupabase({
+      name: artisan.name || artisan.studioName,
+      studioName: artisan.studioName,
+      email,
+      password,
+      district: artisan.district || 'Mayurbhanj',
+      village: artisan.village || `${artisan.district || 'Mayurbhanj'} Craft Cluster`,
+      craftId: artisan.craftId,
+      craftSpecialty: artisan.craftSpecialty,
+      experienceYears: artisan.experienceYears || 8,
+      bio: artisan.bio || '',
+      story: artisan.story || artisan.bio || '',
+      phone: artisan.phone || '+91 94370 00000',
+      image: artisan.image,
+      verified: artisan.verified,
+      existingArtisanId: artisan.id,
+      adminAccessToken: adminSupabaseAccessToken || undefined,
+    });
+    if (!sbResult.ok || !sbResult.userId) {
+      res.status(sbResult.status).json({ error: sbResult.error || 'Could not link Supabase login credentials.' });
+      return;
+    }
+
+    const { hash, salt } = hashPassword(crypto.randomBytes(24).toString('hex'));
+    const previousUid = artisan.userId;
+    artisan.userId = sbResult.userId;
+    artisan.email = email;
+    artisan.isDemo = false;
+
+    const linkedUser: StoredUser = {
+      id: sbResult.userId,
+      fullName: artisan.name || artisan.studioName,
+      email,
+      phone: artisan.phone || '+91 94370 00000',
+      district: artisan.district || 'Mayurbhanj',
+      role: 'ARTISAN',
+      artisanId: artisan.id,
+      authProvider: 'password',
+      isDemo: false,
+      accountStatus: artisan.accountStatus || 'ACTIVE',
+      createdAt: artisan.createdAt || new Date().toISOString(),
+      passwordHash: hash,
+      passwordSalt: salt,
+    };
+    store.users = [
+      linkedUser,
+      ...store.users.filter((u) => u.id !== sbResult.userId && u.id !== previousUid && u.email !== email),
+    ];
+    saveStore(store);
+
+    res.status(200).json({
+      artisan,
+      user: sanitizeUser(linkedUser),
+      firebaseUid: sbResult.userId,
+      supabaseUserId: sbResult.userId,
+      firestorePersisted: Boolean(sbResult.profilePersisted),
+      supabasePersisted: Boolean(sbResult.profilePersisted),
+    });
+    return;
+  }
+
   if (!firebaseWebApiKey) {
-    res.status(503).json({ error: 'Firebase Authentication is not configured on the server.' });
+    res.status(503).json({ error: 'Authentication provider is not configured on the server.' });
     return;
   }
 
@@ -5647,6 +6057,8 @@ app.post('/api/admin/crafts', requireAuth, requireRole('ADMIN'), (req, res) => {
   normalizeCraftGallery(newCraft);
   store.crafts.push(newCraft);
   saveStore(store);
+  const sbToken = String(req.headers['x-supabase-access-token'] || '').trim();
+  void upsertCraftInSupabase(newCraft, sbToken || undefined);
   res.status(201).json({ craft: newCraft, crafts: store.crafts });
 });
 
@@ -7320,6 +7732,45 @@ async function startServer() {
   }
 
   await hydratePublicArtisansFromFirestore();
+
+  // Hydrate persistent public data from Supabase when configured and tables exist
+  if (isServerSupabaseConfigured()) {
+    const sbData = await fetchPublicDataFromSupabase();
+    let sbChanged = false;
+    for (const c of sbData.crafts) {
+      if (!store.crafts.some((x) => x.id === c.id)) {
+        store.crafts.push(c);
+        sbChanged = true;
+      }
+    }
+    for (const a of sbData.artisans) {
+      if (!store.artisans.some((x) => x.id === a.id)) {
+        store.artisans.unshift(a);
+        sbChanged = true;
+      }
+    }
+    for (const sp of sbData.studentProfiles) {
+      if (!store.studentProfiles.some((x) => x.id === sp.id)) {
+        store.studentProfiles.unshift(sp);
+        sbChanged = true;
+      }
+    }
+    for (const p of sbData.products) {
+      if (!store.products.some((x) => x.id === p.id)) {
+        store.products.unshift(p);
+        sbChanged = true;
+      }
+    }
+    for (const proj of sbData.studentProjects) {
+      if (!store.craftLoopProjects.some((x) => x.id === proj.id)) {
+        store.craftLoopProjects.unshift(proj);
+        sbChanged = true;
+      }
+    }
+    if (sbChanged) {
+      saveStore(store);
+    }
+  }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`RUPANTARA server running at http://0.0.0.0:${PORT}`);

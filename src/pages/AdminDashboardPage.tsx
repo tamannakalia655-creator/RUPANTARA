@@ -51,6 +51,7 @@ import {
   updateAccountStatusInFirestore,
   writeAdminProvisionedArtisanToFirestore,
 } from '../lib/firebase';
+import { isSupabaseConfigured, updateSupabaseAccountStatus } from '../lib/supabase';
 import type {
   AccountStatus,
   AiChatMessage,
@@ -409,7 +410,11 @@ export function AdminDashboardPage() {
         method: 'PATCH',
         body: JSON.stringify({ accountStatus: nextStatus }),
       });
-      await updateAccountStatusInFirestore(userId, nextStatus, artisanId);
+      if (isSupabaseConfigured) {
+        await updateSupabaseAccountStatus(userId, nextStatus);
+      } else {
+        await updateAccountStatusInFirestore(userId, nextStatus, artisanId);
+      }
       showToast(
         nextStatus === 'SUSPENDED' ? 'Account suspended permanently.' : 'Account reactivated.',
         'info'

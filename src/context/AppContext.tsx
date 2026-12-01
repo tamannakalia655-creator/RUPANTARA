@@ -25,6 +25,22 @@ import {
   syncOrderToFirestore,
   updateUserProfileInFirestore,
 } from '../lib/firebase';
+import {
+  ensureSupabaseProfile,
+  getSupabaseAccessToken,
+  isSupabaseConfigured,
+  registerBuyerWithSupabase,
+  registerStudentWithSupabase,
+  sendSupabasePasswordReset,
+  signInWithEmailSupabase,
+  signInWithGoogleSupabase,
+  signOutSupabase,
+  subscribeToSupabaseAuth,
+  syncCustomizationDesignToSupabase,
+  syncCustomizationRequestToSupabase,
+  syncOrderToSupabase,
+  updateSupabaseProfile,
+} from '../lib/supabase';
 import type {
   AppNotification,
   ArtisanCustomizationRequest,
@@ -240,6 +256,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (bearerToken) {
           headers.Authorization = `Bearer ${bearerToken}`;
         }
+        if (isSupabaseConfigured && !headers['X-Supabase-Access-Token']) {
+          const sbToken = await getSupabaseAccessToken();
+          if (sbToken) {
+            headers['X-Supabase-Access-Token'] = sbToken;
+          }
+        }
         const res = await fetch(url, { ...options, headers });
         const data = await res.json().catch(() => ({}));
         return { res, data };
@@ -248,27 +270,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const activeToken = overrideToken !== undefined ? overrideToken : token;
       let { res, data } = await execute(activeToken);
 
-      // If Express container restarted and rotated its ephemeral token, transparently re-hydrate from Firebase Auth
+      // If Express container restarted and rotated its ephemeral token, transparently re-hydrate from active Supabase or Firebase session
       if (
         res.status === 401 &&
         overrideToken === undefined &&
-        auth.currentUser &&
-        !url.startsWith('/api/auth/firebase-')
+        !url.startsWith('/api/auth/firebase-') &&
+        !url.startsWith('/api/auth/supabase-')
       ) {
         try {
-          const freshIdToken = await auth.currentUser.getIdToken(true);
-          const sessionRes = await fetch('/api/auth/firebase-session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ idToken: freshIdToken }),
-          });
-          const sessionData = await sessionRes.json().catch(() => ({}));
-          if (sessionRes.ok && sessionData.token && sessionData.user) {
-            setUser(sessionData.user);
-            setToken(sessionData.token);
-            const retried = await execute(sessionData.token);
-            res = retried.res;
-            data = retried.data;
+          if (isSupabaseConfigured) {
+            const sbAccessToken = await getSupabaseAccessToken();
+            if (sbAccessToken) {
+              const sessionRes = await fetch('/api/auth/supabase-session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ accessToken: sbAccessToken }),
+              });
+              const sessionData = await sessionRes.json().catch(() => ({}));
+              if (sessionRes.ok && sessionData.token && sessionData.user) {
+                setUser(sessionData.user);
+                setToken(sessionData.token);
+                const retried = await execute(sessionData.token);
+                res = retried.res;
+                data = retried.data;
+              }
+            }
+          } else if (auth.currentUser) {
+            const freshIdToken = await auth.currentUser.getIdToken(true);
+            const sessionRes = await fetch('/api/auth/firebase-session', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken: freshIdToken }),
+            });
+            const sessionData = await sessionRes.json().catch(() => ({}));
+            if (sessionRes.ok && sessionData.token && sessionData.user) {
+              setUser(sessionData.user);
+              setToken(sessionData.token);
+              const retried = await execute(sessionData.token);
+              res = retried.res;
+              data = retried.data;
+            }
           }
         } catch {
           // Fall through to standard error handling below
@@ -415,9 +456,100 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [apiFetch, refreshBuyerData]
   );
 
+  const hydrateSessionFromSupabaseAccessToken = useCallback(
+    async (accessToken: string): Promise<AuthUser> => {
+      const data = await apiFetch<{
+        user: AuthUser;
+        token: string;
+        artisanProfile?: ArtisanProfile;
+        studentProfile?: StudentCreatorProfile;
+        schemaMissing?: boolean;
+      }>(
+        '/api/auth/supabase-session',
+        {
+          method: 'POST',
+          body: JSON.stringify({ accessToken }),
+        },
+        null
+      );
+
+      setUser(data.user);
+      setToken(data.token);
+      setAuthError(null);
+
+      if (data.artisanProfile) {
+        const artisanProfile = data.artisanProfile;
+        setArtisans((prev) => [artisanProfile, ...prev.filter((a) => a.id !== artisanProfile.id)]);
+      }
+      if (data.studentProfile) {
+        const studentProfile = data.studentProfile;
+        setStudentProfiles((prev) => [studentProfile, ...prev.filter((p) => p.id !== studentProfile.id)]);
+      }
+
+      await refreshBuyerData(data.token);
+      if (data.schemaMissing) {
+        showToast(
+          'Connected to Supabase Auth. Run supabase/migrations/001_rupantara_schema.sql in Supabase SQL Editor to enable full table persistence.',
+          'info'
+        );
+      }
+      return data.user;
+    },
+    [apiFetch, refreshBuyerData, showToast]
+  );
+
   // Permanent session restoration across page refreshes, browser closes, and returning on later days
   useEffect(() => {
     let active = true;
+
+    if (isSupabaseConfigured) {
+      const unsubscribe = subscribeToSupabaseAuth((session) => {
+        void (async () => {
+          if (manualAuthInProgressRef.current) return;
+          if (!session || !session.user) {
+            if (!active) return;
+            setUser(null);
+            setToken(null);
+            setMyOrders([]);
+            setMyComplaints([]);
+            setMyCustomizationRequests([]);
+            setMySupportTickets([]);
+            setNotifications([]);
+            setAuthReady(true);
+            return;
+          }
+
+          try {
+            const ensured = await ensureSupabaseProfile(session.user).catch(() => ({
+              profile: null,
+              wasRecovered: false,
+            }));
+            if (ensured.profile?.account_status === 'SUSPENDED') {
+              await signOutSupabase();
+              if (!active) return;
+              setUser(null);
+              setToken(null);
+              setAuthError('This account has been suspended by an administrator. Please contact support.');
+              setAuthReady(true);
+              return;
+            }
+            await hydrateSessionFromSupabaseAccessToken(session.access_token);
+          } catch (err) {
+            if (!active) return;
+            const msg = err instanceof Error ? err.message : 'Unable to restore your Supabase session.';
+            setAuthError(msg);
+          } finally {
+            if (active) setAuthReady(true);
+          }
+        })();
+      });
+
+      return () => {
+        active = false;
+        unsubscribe();
+      };
+    }
+
     const unsubscribe = subscribeToAuthState((fbUser) => {
       void (async () => {
         if (manualAuthInProgressRef.current) {
@@ -469,7 +601,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       active = false;
       unsubscribe();
     };
-  }, [hydrateSessionFromFirebaseUser]);
+  }, [hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken]);
 
   const loginWithCredentials = useCallback(
     async (identifier: string, password: string) => {
@@ -477,6 +609,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAuthError(null);
       manualAuthInProgressRef.current = true;
       try {
+        if (isSupabaseConfigured) {
+          const { session, wasRecovered } = await signInWithEmailSupabase(identifier, password);
+          const authedUser = await hydrateSessionFromSupabaseAccessToken(session.access_token);
+          setAuthReady(true);
+          showToast(
+            wasRecovered
+              ? `Welcome back, ${authedUser.fullName}. Your profile was synced with Supabase.`
+              : `Welcome back, ${authedUser.fullName}.`
+          );
+          return authedUser;
+        }
         const { fbUser, wasRecovered } = await signInWithEmailFirebase(identifier, password);
         const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
         setAuthReady(true);
@@ -495,7 +638,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthLoading(false);
       }
     },
-    [hydrateSessionFromFirebaseUser, showToast]
+    [hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken, showToast]
   );
 
   const registerBuyer = useCallback(
@@ -504,6 +647,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAuthError(null);
       manualAuthInProgressRef.current = true;
       try {
+        if (isSupabaseConfigured) {
+          const res = await registerBuyerWithSupabase(payload);
+          if (res.needsEmailConfirmation || !res.session) {
+            throw new Error(
+              'Account created in Supabase! Please confirm your email from your inbox, then sign in.'
+            );
+          }
+          const authedUser = await hydrateSessionFromSupabaseAccessToken(res.session.access_token);
+          setAuthReady(true);
+          showToast(`Permanent account created for ${authedUser.fullName}.`);
+          return authedUser;
+        }
         const { fbUser } = await registerBuyerWithFirebase(payload);
         const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
         setAuthReady(true);
@@ -518,7 +673,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthLoading(false);
       }
     },
-    [hydrateSessionFromFirebaseUser, showToast]
+    [hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken, showToast]
   );
 
   const registerStudent = useCallback(
@@ -538,6 +693,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAuthError(null);
       manualAuthInProgressRef.current = true;
       try {
+        if (isSupabaseConfigured) {
+          const res = await registerStudentWithSupabase(payload);
+          if (res.needsEmailConfirmation || !res.session) {
+            throw new Error(
+              'Student creator account registered in Supabase! Please verify your email from your inbox, then sign in.'
+            );
+          }
+          const authedUser = await hydrateSessionFromSupabaseAccessToken(res.session.access_token);
+          setAuthReady(true);
+          showToast(
+            `Welcome to Rupantara Campus Collective, ${authedUser.fullName}! 0% commission active.`
+          );
+          return authedUser;
+        }
         const { fbUser } = await registerStudentWithFirebase(payload);
         const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
         setAuthReady(true);
@@ -554,7 +723,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthLoading(false);
       }
     },
-    [hydrateSessionFromFirebaseUser, showToast]
+    [hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken, showToast]
   );
 
   const loginWithGoogle = useCallback(async () => {
@@ -562,6 +731,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     manualAuthInProgressRef.current = true;
     try {
+      if (isSupabaseConfigured) {
+        await signInWithGoogleSupabase();
+        // OAuth redirects back to /login and restores via onAuthStateChange
+        return user as AuthUser;
+      }
       const { fbUser } = await signInWithGoogleFirebase();
       const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
       setAuthReady(true);
@@ -575,13 +749,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       manualAuthInProgressRef.current = false;
       setAuthLoading(false);
     }
-  }, [hydrateSessionFromFirebaseUser, showToast]);
+  }, [hydrateSessionFromFirebaseUser, showToast, user]);
 
   const resetPassword = useCallback(
     async (email: string) => {
       setAuthLoading(true);
       try {
-        await sendFirebasePasswordReset(email);
+        if (isSupabaseConfigured) {
+          await sendSupabasePasswordReset(email);
+        } else {
+          await sendFirebasePasswordReset(email);
+        }
         showToast(`Password reset email sent to ${email.trim().toLowerCase()}. Check your inbox.`);
       } finally {
         setAuthLoading(false);
@@ -603,7 +781,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     manualAuthInProgressRef.current = true;
     try {
-      await signOutFirebase();
+      await Promise.all([signOutSupabase(), signOutFirebase()]);
     } finally {
       manualAuthInProgressRef.current = false;
     }
@@ -622,7 +800,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateUserProfile = useCallback(
     async (payload: { fullName: string; phone: string; district: string }) => {
-      if (auth.currentUser && user) {
+      if (isSupabaseConfigured && user) {
+        await updateSupabaseProfile(user.id, payload);
+      } else if (auth.currentUser && user) {
         await updateUserProfileInFirestore(user.id, payload);
       }
       const data = await apiFetch<{ user: AuthUser }>('/api/auth/profile', {
@@ -709,7 +889,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(config),
         });
         setSavedCustomizations(data.customizations);
-        void syncCustomizationToFirestore(data.customization).catch(() => {});
+        if (isSupabaseConfigured && user) {
+          void syncCustomizationDesignToSupabase(data.customization, user.fullName, user.email);
+        } else {
+          void syncCustomizationToFirestore(data.customization).catch(() => {});
+        }
         showToast('Customization design saved to your studio library.');
         return data.customization;
       }
@@ -775,6 +959,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       );
       setMyCustomizationRequests((prev) => [data.request, ...prev]);
+      if (isSupabaseConfigured) {
+        void syncCustomizationRequestToSupabase(data.request);
+      }
       showToast(`Customization request ${data.request.requestNumber} sent to ${data.request.artisanName}.`);
       return data.request;
     },
@@ -812,7 +999,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLastOrder(data.order);
       setMyOrders((prev) => [data.order, ...prev]);
       clearCart();
-      void syncOrderToFirestore(data.order).catch(() => {});
+      if (isSupabaseConfigured) {
+        void syncOrderToSupabase(data.order);
+      } else {
+        void syncOrderToFirestore(data.order).catch(() => {});
+      }
       void refreshCatalog();
       showToast(`Demonstration order ${data.order.orderNumber} confirmed!`);
       return data.order;
