@@ -47,6 +47,32 @@ import {
   type NotebookSourcePreset,
 } from '../components/ai/ArtisanVoiceWorkspace';
 import { CraftLoopWorkspace } from '../components/ai/CraftLoopWorkspace';
+import {
+  deleteProductFromFirestore,
+  syncProductGalleryToFirestore,
+} from '../lib/firebase';
+
+const CRAFT_ID_TO_CATEGORY: Record<string, ProductCategory> = {
+  'sabai-grass': 'Sabai Grass Craft',
+  'dhokra-craft': 'Dhokra Metal Craft',
+  'terracotta-craft': 'Terracotta & Clay Art',
+  'stone-carving': 'Stone Carving',
+  'cane-bamboo': 'Cane & Bamboo Craft',
+  'sal-leaf-craft': 'Sal Leaf Craft',
+  'tribal-jewellery': 'Tribal Jewellery',
+  'tassar-textiles': 'Tassar Textiles',
+  'wooden-crafts': 'Wooden Crafts',
+  'traditional-folk-art': 'Traditional Folk Art',
+  'brass-bell-metal': 'Brass & Bell Metal',
+  'lacquered-toys': 'Lacquered Toys & Local Crafts',
+};
+
+function getDefaultCategoryForCraft(craftId?: string): ProductCategory {
+  if (craftId && CRAFT_ID_TO_CATEGORY[craftId]) {
+    return CRAFT_ID_TO_CATEGORY[craftId];
+  }
+  return PRODUCT_CATEGORIES[0];
+}
 
 interface ArtisanDashboardData {
   profile: ArtisanProfile;
@@ -172,7 +198,7 @@ export function ArtisanDashboardPage() {
   const [newStock, setNewStock] = useState('10');
   const [newCategory, setNewCategory] = useState<ProductCategory>(() => {
     const incoming = searchParams.get('prefillCategory') as ProductCategory | null;
-    return incoming && PRODUCT_CATEGORIES.includes(incoming) ? incoming : 'Sarees and Textiles';
+    return incoming && PRODUCT_CATEGORIES.includes(incoming) ? incoming : PRODUCT_CATEGORIES[0];
   });
   const [newCraftId, setNewCraftId] = useState('sabai-grass');
   const [newDescription, setNewDescription] = useState(() => searchParams.get('prefillDesc') || '');
@@ -186,11 +212,14 @@ export function ArtisanDashboardPage() {
   const [editName, setEditName] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editStock, setEditStock] = useState('');
+  const [editCategory, setEditCategory] = useState<ProductCategory>(PRODUCT_CATEGORIES[0]);
+  const [editCraftId, setEditCraftId] = useState('sabai-grass');
   const [editMaterials, setEditMaterials] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editCustomizable, setEditCustomizable] = useState(true);
   const [editImageData, setEditImageData] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Customization Requests Drafts & Timeline Toggles
   const [reqDrafts, setReqDrafts] = useState<Record<string, ReqActionDraft>>({});
@@ -271,7 +300,12 @@ export function ArtisanDashboardPage() {
         setStory(res.profile.story);
         setAvailabilityStatus(res.profile.availabilityStatus || 'Available');
         setTypicalTurnaroundDays(String(res.profile.typicalTurnaroundDays || 12));
-        setNewCraftId(res.profile.craftId);
+        if (res.profile.craftId) {
+          setNewCraftId(res.profile.craftId);
+          if (!searchParams.get('prefillCategory')) {
+            setNewCategory(getDefaultCategoryForCraft(res.profile.craftId));
+          }
+        }
       }
       // Seed defaults for customization request forms
       const nextDrafts: Record<string, ReqActionDraft> = {};
@@ -363,21 +397,27 @@ export function ArtisanDashboardPage() {
     e.preventDefault();
     setCreatingProduct(true);
     try {
-      await apiFetch('/api/artisan/products', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newName,
-          price: Number(newPrice),
-          stock: Number(newStock),
-          category: newCategory,
-          craftId: newCraftId,
-          description: newDescription,
-          materials: newMaterials,
-          customizable: newCustomizable,
-          image: newImageData || undefined,
-        }),
-      });
-      showToast('Product submitted for admin approval.');
+      const res = await apiFetch<{ product: Product; persisted?: boolean; supabaseSynced?: boolean }>(
+        '/api/artisan/products',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newName,
+            price: Number(newPrice),
+            stock: Number(newStock),
+            category: newCategory,
+            craftId: newCraftId,
+            description: newDescription,
+            materials: newMaterials,
+            customizable: newCustomizable,
+            image: newImageData || undefined,
+          }),
+        }
+      );
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
+      showToast('Product saved permanently to your studio catalog.');
       setNewName('');
       setNewDescription('');
       setNewImageData('');
@@ -395,6 +435,10 @@ export function ArtisanDashboardPage() {
     setEditName(prod.name);
     setEditPrice(String(prod.price));
     setEditStock(String(prod.stock));
+    setEditCategory(
+      PRODUCT_CATEGORIES.includes(prod.category) ? prod.category : getDefaultCategoryForCraft(prod.craftId)
+    );
+    setEditCraftId(prod.craftId || data?.profile?.craftId || 'sabai-grass');
     setEditMaterials(prod.materials);
     setEditDescription(prod.description);
     setEditCustomizable(prod.customizable);
@@ -406,19 +450,24 @@ export function ArtisanDashboardPage() {
     if (!editingProduct) return;
     setSavingEdit(true);
     try {
-      await apiFetch(`/api/artisan/products/${editingProduct.id}`, {
+      const res = await apiFetch<{ product: Product }>(`/api/artisan/products/${editingProduct.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
           name: editName.trim(),
           price: Number(editPrice),
           stock: Number(editStock),
+          category: editCategory,
+          craftId: editCraftId,
           materials: editMaterials.trim(),
           description: editDescription.trim(),
           customizable: editCustomizable,
           image: editImageData || undefined,
         }),
       });
-      showToast(`Updated "${editName.trim()}".`);
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
+      showToast(`Saved permanent changes to "${editName.trim()}".`);
       setEditingProduct(null);
       await loadDashboard();
       await refreshCatalog();
@@ -432,10 +481,13 @@ export function ArtisanDashboardPage() {
   async function handleStockDelta(product: Product, delta: number) {
     const nextStock = Math.max(0, product.stock + delta);
     try {
-      await apiFetch(`/api/artisan/products/${product.id}`, {
+      const res = await apiFetch<{ product: Product }>(`/api/artisan/products/${product.id}`, {
         method: 'PATCH',
         body: JSON.stringify({ stock: nextStock }),
       });
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
       await loadDashboard();
       await refreshCatalog();
     } catch (err) {
@@ -443,12 +495,37 @@ export function ArtisanDashboardPage() {
     }
   }
 
+  async function handleToggleOutOfStock(product: Product) {
+    const nextStock = product.stock === 0 ? 5 : 0;
+    try {
+      const res = await apiFetch<{ product: Product }>(`/api/artisan/products/${product.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stock: nextStock }),
+      });
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
+      showToast(
+        nextStock === 0
+          ? `"${product.name}" marked Out of Stock (saved permanently).`
+          : `"${product.name}" restocked to ${nextStock} units (saved permanently).`
+      );
+      await loadDashboard();
+      await refreshCatalog();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update stock status.', 'error');
+    }
+  }
+
   async function handleToggleCustomizable(product: Product) {
     try {
-      await apiFetch(`/api/artisan/products/${product.id}`, {
+      const res = await apiFetch<{ product: Product }>(`/api/artisan/products/${product.id}`, {
         method: 'PATCH',
         body: JSON.stringify({ customizable: !product.customizable }),
       });
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
       await loadDashboard();
       await refreshCatalog();
     } catch (err) {
@@ -459,7 +536,9 @@ export function ArtisanDashboardPage() {
   async function handleDeleteProduct(productId: string) {
     try {
       await apiFetch(`/api/artisan/products/${productId}`, { method: 'DELETE' });
-      showToast('Listing removed from your studio.', 'info');
+      void deleteProductFromFirestore(productId);
+      setConfirmDeleteId(null);
+      showToast('Listing permanently deleted from your studio.', 'info');
       await loadDashboard();
       await refreshCatalog();
     } catch (err) {
@@ -1081,7 +1160,11 @@ export function ArtisanDashboardPage() {
               </select>
               <select
                 value={newCraftId}
-                onChange={(e) => setNewCraftId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setNewCraftId(nextId);
+                  setNewCategory(getDefaultCategoryForCraft(nextId));
+                }}
                 className="w-full px-3.5 py-2.5 bg-[#F8F7F4] border border-[#1C2420]/15 rounded-lg text-sm"
               >
                 {crafts.map((c) => (
@@ -1135,7 +1218,7 @@ export function ArtisanDashboardPage() {
                 disabled={creatingProduct}
                 className="w-full py-2.5 rounded-lg bg-[#1B3B2F] text-white text-sm font-semibold hover:bg-[#132920] disabled:opacity-50"
               >
-                {creatingProduct ? 'Submitting Listing...' : 'Publish Listing for Review'}
+                {creatingProduct ? 'Saving Listing...' : 'Save & Publish Listing'}
               </button>
             </form>
 
@@ -1200,7 +1283,8 @@ export function ArtisanDashboardPage() {
                             {prod.name}
                           </h3>
                           <p className="text-xs text-[#58635D] mt-0.5">
-                            {prod.category} ·{' '}
+                            {prod.craftName || crafts.find((c) => c.id === prod.craftId)?.name || prod.category}
+                            {prod.craftName && prod.craftName !== prod.category ? ` · ${prod.category}` : ''} ·{' '}
                             <strong
                               className={
                                 prod.approvalStatus === 'APPROVED'
@@ -1223,7 +1307,7 @@ export function ArtisanDashboardPage() {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1C2420]/8">
-                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs">
                           <div className="inline-flex items-center gap-1.5">
                             <span className="text-[#58635D]">Stock:</span>
                             <button
@@ -1247,6 +1331,18 @@ export function ArtisanDashboardPage() {
 
                           <button
                             type="button"
+                            onClick={() => void handleToggleOutOfStock(prod)}
+                            className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
+                              prod.stock === 0
+                                ? 'bg-[#1B3B2F] border-[#1B3B2F] text-white hover:bg-[#132920]'
+                                : 'bg-[#8C2D2D]/8 border-[#8C2D2D]/30 text-[#8C2D2D] hover:bg-[#8C2D2D]/15'
+                            }`}
+                          >
+                            {prod.stock === 0 ? 'Restock (+5)' : 'Mark Out of Stock'}
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => void handleToggleCustomizable(prod)}
                             className={`px-2.5 py-1 rounded text-[11px] border ${
                               prod.customizable
@@ -1267,14 +1363,33 @@ export function ArtisanDashboardPage() {
                             <Edit3 className="w-3.5 h-3.5" />
                             Edit
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteProduct(prod.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-[#8C2D2D] hover:bg-[#8C2D2D]/10"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Delete
-                          </button>
+                          {confirmDeleteId === prod.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteProduct(prod.id)}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#8C2D2D] text-white text-xs font-semibold hover:bg-[#722222]"
+                              >
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1.5 rounded-lg border border-[#1C2420]/20 text-xs text-[#58635D]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(prod.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-[#8C2D2D] hover:bg-[#8C2D2D]/10"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2391,6 +2506,30 @@ export function ArtisanDashboardPage() {
                 placeholder="Stock"
                 className="px-3.5 py-2 bg-[#F8F7F4] border border-[#1C2420]/15 rounded-lg text-sm font-mono"
               />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <select
+                value={editCategory}
+                onChange={(e) => setEditCategory(e.target.value as ProductCategory)}
+                className="w-full px-3.5 py-2 bg-[#F8F7F4] border border-[#1C2420]/15 rounded-lg text-sm"
+              >
+                {PRODUCT_CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={editCraftId}
+                onChange={(e) => setEditCraftId(e.target.value)}
+                className="w-full px-3.5 py-2 bg-[#F8F7F4] border border-[#1C2420]/15 rounded-lg text-sm"
+              >
+                {crafts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    Craft: {c.name}
+                  </option>
+                ))}
+              </select>
             </div>
             <input
               type="text"

@@ -99,6 +99,56 @@ export function ArtisanVoiceWorkspace({
   const [nbBrief, setNbBrief] = useState<NotebookAudioBrief | null>(null);
   const [nbLightboxUrl, setNbLightboxUrl] = useState<string | null>(null);
   const [nbRecLang, setNbRecLang] = useState<'en-IN' | 'or-IN' | 'hi-IN'>('en-IN');
+  const [browserSpeaking, setBrowserSpeaking] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  function handleToggleBrowserSpeech(brief: NotebookAudioBrief) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      showToast('Browser speech playback is not supported on this device.', 'info');
+      return;
+    }
+    if (browserSpeaking) {
+      window.speechSynthesis.cancel();
+      setBrowserSpeaking(false);
+      return;
+    }
+    const textToSpeak =
+      brief.spokenScript?.trim() ||
+      (brief.targetLanguage === 'odia'
+        ? brief.odiaTranslation
+        : brief.targetLanguage === 'hindi'
+          ? brief.hindiTranslation
+          : brief.englishSummary) ||
+      brief.englishSummary;
+    if (!textToSpeak) return;
+
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(textToSpeak);
+    const langCode =
+      brief.targetLanguage === 'odia'
+        ? 'or-IN'
+        : brief.targetLanguage === 'hindi'
+          ? 'hi-IN'
+          : 'en-IN';
+    utterance.lang = langCode;
+    const voices = window.speechSynthesis.getVoices();
+    const matchedVoice =
+      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.toLowerCase())) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.slice(0, 2))) ||
+      voices.find((v) => v.lang.toLowerCase().includes('in'));
+    if (matchedVoice) utterance.voice = matchedVoice;
+    utterance.onend = () => setBrowserSpeaking(false);
+    utterance.onerror = () => setBrowserSpeaking(false);
+    setBrowserSpeaking(true);
+    window.speechSynthesis.speak(utterance);
+  }
 
   const nbImageInputRef = useRef<HTMLInputElement | null>(null);
   const nbAudioInputRef = useRef<HTMLInputElement | null>(null);
@@ -165,15 +215,17 @@ export function ArtisanVoiceWorkspace({
         }),
       });
 
-      setArtifact(res.artifact);
-      setStudioMode('listing');
+      if (res.artifact) {
+        setArtifact(res.artifact);
+        setStudioMode('listing');
+      }
       setMessages((prev) => [
         ...prev,
         {
           id: `av-a-${Date.now()}`,
           role: 'assistant',
           text: res.reply,
-          followUpSuggestions: res.followUpSuggestions || [],
+          followUpSuggestions: Array.isArray(res.followUpSuggestions) ? res.followUpSuggestions : [],
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -871,9 +923,34 @@ export function ArtisanVoiceWorkspace({
                     />
                   </div>
                 ) : nbBrief.audioError ? (
-                  <div className="p-3.5 bg-[#692C36]/10 border border-[#692C36]/25 text-xs text-[#692C36]">
-                    <strong>Audio note: </strong>
-                    {nbBrief.audioError}
+                  <div className="p-4 bg-[#29251F] text-[#FBF8F2] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs text-[#E7C986] font-medium">
+                        <Volume2 className="w-3.5 h-3.5" />
+                        Listen Aloud (Device Voice Preview)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleBrowserSpeech(nbBrief)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#A64B35] text-[#FBF8F2] text-xs font-medium hover:bg-[#8A3B28]"
+                      >
+                        {browserSpeaking ? (
+                          <>
+                            <Square className="w-3 h-3 fill-current" />
+                            Stop Speaking
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            Play Spoken Brief
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-[#F7F1E6]/75">
+                      <strong>Studio WAV audio note: </strong>
+                      {nbBrief.audioError}
+                    </p>
                   </div>
                 ) : null}
 

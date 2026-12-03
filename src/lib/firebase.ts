@@ -15,6 +15,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -233,6 +234,15 @@ export function subscribeToAuthState(callback: (fbUser: FirebaseUser | null) => 
 }
 
 export async function getUserProfileFromFirestore(uid: string): Promise<FirestoreUserProfile | null> {
+  const current = auth.currentUser;
+  if (!current) return null;
+  try {
+    await current.getIdToken();
+  } catch {
+    return null;
+  }
+  if (!auth.currentUser) return null;
+
   const safeId = sanitizeFirestoreId(uid);
   const userDocRef = doc(db, 'users', safeId);
   try {
@@ -240,12 +250,14 @@ export async function getUserProfileFromFirestore(uid: string): Promise<Firestor
     if (!snap.exists()) return null;
     return parseFirestoreUserDoc(safeId, snap.data() as Record<string, unknown>);
   } catch {
+    if (!auth.currentUser) return null;
     // Fallback to cached getDoc if temporarily offline or server lookup retries
     try {
       const cachedSnap = await getDoc(userDocRef);
       if (!cachedSnap.exists()) return null;
       return parseFirestoreUserDoc(safeId, cachedSnap.data() as Record<string, unknown>);
     } catch (err) {
+      if (!auth.currentUser) return null;
       handleFirestoreError(err, OperationType.GET, `users/${safeId}`);
     }
   }
@@ -261,11 +273,27 @@ export async function ensureUserProfileInFirestore(
     studentCreatorId?: string;
     authProvider?: 'password' | 'google';
   }
-): Promise<{ profile: FirestoreUserProfile; wasRecovered: boolean }> {
+): Promise<{ profile: FirestoreUserProfile | null; wasRecovered: boolean }> {
+  if (!auth.currentUser || auth.currentUser.uid !== fbUser.uid) {
+    return { profile: null, wasRecovered: false };
+  }
+  try {
+    await fbUser.getIdToken();
+  } catch {
+    await signOut(auth).catch(() => undefined);
+    return { profile: null, wasRecovered: false };
+  }
+  if (!auth.currentUser || auth.currentUser.uid !== fbUser.uid) {
+    return { profile: null, wasRecovered: false };
+  }
+
   const safeId = sanitizeFirestoreId(fbUser.uid);
   const existingProfile = await getUserProfileFromFirestore(safeId);
   if (existingProfile) {
     return { profile: existingProfile, wasRecovered: false };
+  }
+  if (!auth.currentUser || auth.currentUser.uid !== fbUser.uid) {
+    return { profile: null, wasRecovered: false };
   }
 
   const normalizedEmail = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
@@ -310,6 +338,9 @@ export async function ensureUserProfileInFirestore(
   try {
     await setDoc(doc(db, 'users', safeId), docPayload);
   } catch (error) {
+    if (!auth.currentUser) {
+      return { profile: null, wasRecovered: false };
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 
@@ -364,6 +395,9 @@ export async function registerBuyerWithFirebase(payload: {
       role: 'BUYER',
       authProvider: 'password',
     });
+    if (!profile) {
+      throw new Error('Could not initialize your account profile. Please try again.');
+    }
     return { fbUser, profile };
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
@@ -409,6 +443,9 @@ export async function registerStudentWithFirebase(payload: {
       studentCreatorId,
       authProvider: 'password',
     });
+    if (!profile) {
+      throw new Error('Could not initialize your student profile. Please try again.');
+    }
 
     // Save public student creator showcase profile in Cloud Firestore (no private email/phone PII)
     const studentDoc: Record<string, unknown> = {
@@ -460,6 +497,9 @@ export async function signInWithEmailFirebase(
     const { profile, wasRecovered } = await ensureUserProfileInFirestore(fbUser, {
       authProvider: 'password',
     });
+    if (!profile) {
+      throw new Error('Your session expired while signing in. Please try again.');
+    }
     if (profile.accountStatus === 'SUSPENDED') {
       await signOut(auth).catch(() => undefined);
       throw new Error('This account has been suspended by an administrator. Please contact support.');
@@ -485,6 +525,9 @@ export async function signInWithGoogleFirebase(): Promise<{
     const { profile, wasRecovered } = await ensureUserProfileInFirestore(fbUser, {
       authProvider: 'google',
     });
+    if (!profile) {
+      throw new Error('Your Google session could not be verified. Please try again.');
+    }
     if (profile.accountStatus === 'SUSPENDED') {
       await signOut(auth).catch(() => undefined);
       throw new Error('This account has been suspended by an administrator. Please contact support.');
@@ -523,7 +566,7 @@ export async function updateUserProfileInFirestore(
   payload: { fullName: string; phone: string; district: string }
 ): Promise<void> {
   const fbUser = auth.currentUser;
-  if (!fbUser) return;
+  if (!fbUser || fbUser.uid !== uid) return;
   const safeId = sanitizeFirestoreId(uid);
   const path = `users/${safeId}`;
   try {
@@ -534,6 +577,7 @@ export async function updateUserProfileInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (!auth.currentUser) return;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -967,7 +1011,7 @@ export async function syncProductGalleryToFirestore(product: {
         category: (product.category || 'Sabai Grass Craft').slice(0, 80),
         craftId: safeCraftId,
         artisanId: safeArtisanId,
-        artisanUid: safeArtisanId,
+        artisanUid: sanitizeFirestoreId(fbUser.uid),
         district: (product.district || 'Mayurbhanj').slice(0, 80),
         primaryImageUrl: imageUrls[0],
         imageUrls,
@@ -982,5 +1026,17 @@ export async function syncProductGalleryToFirestore(product: {
     );
   } catch (err) {
     console.warn('Firestore product gallery mirror skipped:', path, err);
+  }
+}
+
+export async function deleteProductFromFirestore(productId: string) {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !productId) return;
+  const safeId = sanitizeFirestoreId(productId);
+  const path = `products/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'products', safeId));
+  } catch (err) {
+    console.warn('Firestore product delete mirror skipped:', path, err);
   }
 }

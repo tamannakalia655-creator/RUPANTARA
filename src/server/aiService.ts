@@ -62,8 +62,8 @@ export class AiServiceError extends Error {
   }
 }
 
-const DEFAULT_CF_CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
-const FALLBACK_CF_CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+const DEFAULT_CF_CHAT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+const FALLBACK_CF_CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 const DEFAULT_CF_VISION_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
 const FALLBACK_CF_VISION_MODEL = '@cf/llava-hf/llava-1.5-7b-hf';
 const DEFAULT_CF_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
@@ -114,6 +114,9 @@ const CF_IMAGE_FALLBACK_CHAIN = [
 // Runtime non-secret overrides configurable by ADMIN (strictly free-tier models only)
 let runtimePreferredTextProvider: 'cloudflare' | 'openrouter' | null = null;
 let runtimeOpenRouterFreeModel: string | null = null;
+// Circuit breaker: temporarily deprioritize OpenRouter after timeouts/upstream failures when Cloudflare is available
+let openRouterCooldownUntil = 0;
+const OPENROUTER_COOLDOWN_MS = 5 * 60 * 1000;
 
 function isPlaceholder(value: string | undefined): boolean {
   if (!value) return true;
@@ -159,15 +162,29 @@ export function getAiConfig() {
   const openRouterApiKey = (process.env.OPENROUTER_API_KEY || '').trim();
   const openRouterConfigured = !isPlaceholder(openRouterApiKey);
 
-  const requestedProvider = (
-    runtimePreferredTextProvider ||
-    process.env.AI_TEXT_PROVIDER ||
-    'openrouter'
-  )
-    .trim()
-    .toLowerCase();
-  const preferredTextProvider: 'cloudflare' | 'openrouter' =
-    requestedProvider === 'cloudflare' ? 'cloudflare' : 'openrouter';
+  const envProvider = (process.env.AI_TEXT_PROVIDER || '').trim().toLowerCase();
+  const rawOrModel = (
+    runtimeOpenRouterFreeModel ||
+    process.env.OPENROUTER_FREE_MODEL ||
+    DEFAULT_OPENROUTER_FREE_MODEL
+  ).trim();
+  const openRouterModel = isValidFreeOpenRouterModel(rawOrModel)
+    ? rawOrModel
+    : DEFAULT_OPENROUTER_FREE_MODEL;
+
+  const openRouterCoolingDown = Date.now() < openRouterCooldownUntil;
+
+  // Prefer Cloudflare Workers AI when configured and the default openrouter/free auto-router is selected
+  // (unless Admin explicitly chose openrouter at runtime), because openrouter/free frequently stalls >20s
+  // on multilingual Indic JSON payloads while Cloudflare Llama 3.3 70B responds reliably in ~4-7s.
+  let preferredTextProvider: 'cloudflare' | 'openrouter';
+  if (runtimePreferredTextProvider) {
+    preferredTextProvider = runtimePreferredTextProvider;
+  } else if (cloudflareConfigured && (envProvider === 'cloudflare' || openRouterModel === 'openrouter/free' || openRouterCoolingDown)) {
+    preferredTextProvider = 'cloudflare';
+  } else {
+    preferredTextProvider = envProvider === 'cloudflare' ? 'cloudflare' : 'openrouter';
+  }
 
   const rawCfChat = (process.env.CLOUDFLARE_CHAT_MODEL || DEFAULT_CF_CHAT_MODEL).trim();
   const cfChatModel = ALLOWED_CF_CHAT_MODELS.has(rawCfChat) ? rawCfChat : DEFAULT_CF_CHAT_MODEL;
@@ -180,15 +197,6 @@ export function getAiConfig() {
   const cfImageModel = ALLOWED_CF_IMAGE_MODELS.has(rawCfImage)
     ? rawCfImage
     : DEFAULT_CF_IMAGE_MODEL;
-
-  const rawOrModel = (
-    runtimeOpenRouterFreeModel ||
-    process.env.OPENROUTER_FREE_MODEL ||
-    DEFAULT_OPENROUTER_FREE_MODEL
-  ).trim();
-  const openRouterModel = isValidFreeOpenRouterModel(rawOrModel)
-    ? rawOrModel
-    : DEFAULT_OPENROUTER_FREE_MODEL;
 
   const activeTextProvider: 'cloudflare' | 'openrouter' | 'unconfigured' =
     preferredTextProvider === 'openrouter'
@@ -266,6 +274,54 @@ function buildCloudflareRunUrl(accountId: string, model: string): string {
   return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${safePath}`;
 }
 
+function repairJsonControlChars(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  // Remove trailing commas before closing } or ]
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function tryParseJsonCandidate<T>(candidate: string): T | null {
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    try {
+      return JSON.parse(repairJsonControlChars(candidate)) as T;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function parseJsonRobustly<T>(raw: unknown): T {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     return raw as T;
@@ -274,21 +330,47 @@ function parseJsonRobustly<T>(raw: unknown): T {
   if (!text) {
     throw new Error('Model returned an empty response.');
   }
-  const stripped = text
+
+  // Strip reasoning blocks (e.g. <think>...</think>) emitted by some free reasoning models
+  const withoutThink = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  // Prefer fenced JSON block if present anywhere in the response
+  const fencedMatch = withoutThink.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const stripped = (fencedMatch ? fencedMatch[1] : withoutThink)
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
-  try {
-    return JSON.parse(stripped) as T;
-  } catch {
-    // Attempt extracting outermost JSON object if model wrapped prose around it
-    const firstBrace = stripped.indexOf('{');
-    const lastBrace = stripped.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as T;
-    }
-    throw new Error('Model returned malformed JSON.');
+  const direct = tryParseJsonCandidate<T>(stripped);
+  if (direct !== null) return direct;
+
+  // Attempt extracting outermost JSON object if model wrapped prose around it
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const sliced = tryParseJsonCandidate<T>(stripped.slice(firstBrace, lastBrace + 1));
+    if (sliced !== null) return sliced;
+  }
+
+  // Fallback to searching the full un-fenced text if fence extraction missed the JSON object
+  const fallbackFirst = withoutThink.indexOf('{');
+  const fallbackLast = withoutThink.lastIndexOf('}');
+  if (fallbackFirst !== -1 && fallbackLast > fallbackFirst) {
+    const sliced = tryParseJsonCandidate<T>(withoutThink.slice(fallbackFirst, fallbackLast + 1));
+    if (sliced !== null) return sliced;
+  }
+
+  throw new Error('Model returned malformed JSON.');
+}
+
+function validateRequiredSchemaKeys(parsed: unknown, jsonSchema?: Record<string, unknown>): void {
+  if (!jsonSchema || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const required = Array.isArray(jsonSchema.required) ? (jsonSchema.required as string[]) : [];
+  if (required.length === 0) return;
+  const record = parsed as Record<string, unknown>;
+  const missing = required.filter((key) => record[key] === undefined || record[key] === null);
+  if (missing.length > 0) {
+    throw new Error(`Model JSON omitted required keys: ${missing.join(', ')}`);
   }
 }
 
@@ -462,6 +544,7 @@ async function callCloudflareChat(params: {
   messages: ChatMessage[];
   systemInstruction: string;
   jsonSchema?: Record<string, unknown>;
+  preferFastModel?: boolean;
 }): Promise<{ raw: unknown; modelUsed: string }> {
   const cfg = getAiConfig();
   if (!cfg.cloudflareConfigured) {
@@ -472,8 +555,11 @@ async function callCloudflareChat(params: {
     );
   }
 
+  const requiredKeys = Array.isArray(params.jsonSchema?.required)
+    ? (params.jsonSchema?.required as string[])
+    : [];
   const schemaDirective = params.jsonSchema
-    ? `\n\nCRITICAL OUTPUT FORMAT: Respond with ONLY a valid JSON object matching this exact JSON Schema (no markdown fences, no commentary outside the JSON):\n${JSON.stringify(params.jsonSchema)}`
+    ? `\n\nCRITICAL OUTPUT FORMAT: Respond with ONLY a valid JSON object matching this exact JSON Schema (no markdown fences, no commentary outside the JSON). You MUST populate ALL required keys (${requiredKeys.join(', ')}) with complete, non-null values:\n${JSON.stringify(params.jsonSchema)}`
     : '';
 
   const fullMessages: ChatMessage[] = [
@@ -481,30 +567,25 @@ async function callCloudflareChat(params: {
     ...params.messages,
   ];
 
-  const modelsToTry = [cfg.cfChatModel];
-  if (!modelsToTry.includes(FALLBACK_CF_CHAT_MODEL)) {
-    modelsToTry.push(FALLBACK_CF_CHAT_MODEL);
-  }
+  const modelsToTry = params.preferFastModel
+    ? [FALLBACK_CF_CHAT_MODEL, ...(cfg.cfChatModel !== FALLBACK_CF_CHAT_MODEL ? [cfg.cfChatModel] : [])]
+    : [cfg.cfChatModel, ...(cfg.cfChatModel !== FALLBACK_CF_CHAT_MODEL ? [FALLBACK_CF_CHAT_MODEL] : [])];
 
   let lastError: unknown = null;
 
   for (const model of modelsToTry) {
     const url = buildCloudflareRunUrl(cfg.cfAccountId, model);
 
-    // Try json_schema first when schema provided, then fall back to json_object if edge model rejects schema
-    const formatAttempts: Array<Record<string, unknown> | undefined> = params.jsonSchema
-      ? [
-          { type: 'json_schema', json_schema: params.jsonSchema },
-          { type: 'json_object' },
-        ]
-      : [undefined];
+    // Avoid Cloudflare's constrained JSON grammar sampler, which stalls on Indic Unicode scripts (Odia/Hindi);
+    // schemaDirective + parseJsonRobustly already enforce and parse strict JSON reliably at full speed.
+    const formatAttempts: Array<Record<string, unknown> | undefined> = [undefined];
 
     for (let attemptIdx = 0; attemptIdx < formatAttempts.length; attemptIdx++) {
       const responseFormat = formatAttempts[attemptIdx];
       try {
         const body: Record<string, unknown> = {
           messages: fullMessages,
-          max_tokens: 1800,
+          max_tokens: params.jsonSchema ? 2400 : 1200,
         };
         if (responseFormat) {
           body.response_format = responseFormat;
@@ -517,6 +598,7 @@ async function callCloudflareChat(params: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(body),
+          signal: AbortSignal.timeout(model === FALLBACK_CF_CHAT_MODEL ? 35000 : 45000),
         });
 
         const payload = (await resp.json().catch(() => null)) as {
@@ -527,6 +609,7 @@ async function callCloudflareChat(params: {
 
         if (!resp.ok || payload?.success === false) {
           const detail = extractCloudflareErrorMessage(payload, `HTTP ${resp.status}`);
+          console.warn(`[RUPANTARA AI] Cloudflare ${model} failed (${resp.status}):`, detail.slice(0, 200));
           // If json_schema itself caused a 400 validation issue, retry with json_object
           if (resp.status === 400 && attemptIdx === 0 && formatAttempts.length > 1) {
             continue;
@@ -534,7 +617,7 @@ async function callCloudflareChat(params: {
           const classified = classifyHttpError('Cloudflare Workers AI', resp.status, detail);
           if (classified.code === 'RATE_LIMIT' || classified.code === 'UPSTREAM_ERROR') {
             lastError = classified;
-            await new Promise((r) => setTimeout(r, 700));
+            await new Promise((r) => setTimeout(r, 500));
             break; // try fallback free model
           }
           throw classified;
@@ -549,12 +632,23 @@ async function callCloudflareChat(params: {
           throw new AiServiceError(502, 'Cloudflare Workers AI returned an empty response.', 'UPSTREAM_ERROR');
         }
 
+        // Validate structured JSON and required top-level keys inside the model loop so incomplete JSON falls over to the next model
+        if (params.jsonSchema) {
+          const parsedCheck = parseJsonRobustly(raw);
+          validateRequiredSchemaKeys(parsedCheck, params.jsonSchema);
+        }
+
         return { raw, modelUsed: model };
       } catch (err) {
         lastError = err;
+        console.warn(
+          `[RUPANTARA AI] Cloudflare ${model} error:`,
+          err instanceof Error ? err.message.slice(0, 180) : String(err)
+        );
         if (err instanceof AiServiceError && (err.code === 'AUTH_ERROR' || err.code === 'QUOTA_EXCEEDED')) {
           throw err;
         }
+        break;
       }
     }
   }
@@ -579,10 +673,14 @@ async function callOpenRouterFreeChat(params: {
     );
   }
 
-  // Strictly enforce free-tier OpenRouter models only
-  const candidateModels = [cfg.openRouterModel, 'openrouter/free'].filter(
-    (m, idx, arr) => isValidFreeOpenRouterModel(m) && arr.indexOf(m) === idx
-  );
+  // Strictly enforce free-tier OpenRouter models only, with fast failover
+  const candidateModels = [
+    cfg.openRouterModel,
+    'openrouter/free',
+    ...ALLOWED_OPENROUTER_FREE_MODELS.map((m) => m.id),
+  ]
+    .filter((m, idx, arr) => isValidFreeOpenRouterModel(m) && arr.indexOf(m) === idx)
+    .slice(0, 2);
 
   if (candidateModels.length === 0) {
     throw new AiServiceError(
@@ -593,78 +691,111 @@ async function callOpenRouterFreeChat(params: {
   }
 
   const schemaDirective = params.jsonSchema
-    ? `\n\nCRITICAL OUTPUT FORMAT: Respond with ONLY a valid JSON object matching this exact JSON Schema (no markdown code fences, no extra prose):\n${JSON.stringify(params.jsonSchema)}`
+    ? `\n\nCRITICAL OUTPUT FORMAT: Respond with ONLY a valid JSON object matching this exact JSON Schema (no markdown code fences, no <think> tags, no extra prose outside the JSON):\n${JSON.stringify(params.jsonSchema)}`
     : '';
 
-  const orMessages: Array<Record<string, unknown>> = [
-    { role: 'system', content: `${params.systemInstruction}${schemaDirective}` },
-  ];
+  const buildOrMessages = (includeImage: boolean): Array<Record<string, unknown>> => {
+    const out: Array<Record<string, unknown>> = [
+      { role: 'system', content: `${params.systemInstruction}${schemaDirective}` },
+    ];
 
-  for (let i = 0; i < params.messages.length; i++) {
-    const m = params.messages[i];
-    const isLastUser = m.role === 'user' && i === params.messages.length - 1;
-    if (isLastUser && params.latestImage) {
-      orMessages.push({
-        role: 'user',
-        content: [
-          { type: 'text', text: m.content },
-          {
-            type: 'image_url',
-            image_url: {
-              url: `data:${params.latestImage.mime};base64,${params.latestImage.base64}`,
+    for (let i = 0; i < params.messages.length; i++) {
+      const m = params.messages[i];
+      const isLastUser = m.role === 'user' && i === params.messages.length - 1;
+      if (includeImage && isLastUser && params.latestImage) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: m.content },
+            {
+              type: 'image_url',
+              image_url: {
+                url: `data:${params.latestImage.mime};base64,${params.latestImage.base64}`,
+              },
             },
-          },
-        ],
-      });
-    } else {
-      orMessages.push({ role: m.role, content: m.content });
+          ],
+        });
+      } else {
+        out.push({ role: m.role, content: m.content });
+      }
     }
-  }
+    return out;
+  };
 
   let lastError: unknown = null;
 
-  for (const model of candidateModels) {
-    try {
-      const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cfg.openRouterApiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': process.env.APP_URL || 'https://rupantara.app',
-          'X-Title': 'RUPANTARA Cultural Commerce',
-        },
-        body: JSON.stringify({
-          model,
-          messages: orMessages,
-          ...(params.jsonSchema ? { response_format: { type: 'json_object' } } : {}),
-        }),
-      });
+  for (let idx = 0; idx < candidateModels.length; idx++) {
+    const model = candidateModels[idx];
+    const timeoutMs = idx === 0 ? 15000 : 12000;
+    // Try with image first only if provided; if a text-only free model rejects image_url, retry text-only
+    const imageAttempts = params.latestImage ? [true, false] : [false];
 
-      const payload = (await resp.json().catch(() => null)) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        error?: { message?: string; code?: number };
-      } | null;
+    for (const includeImage of imageAttempts) {
+      try {
+        const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.openRouterApiKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': process.env.APP_URL || 'https://rupantara.app',
+            'X-Title': 'RUPANTARA Cultural Commerce',
+          },
+          body: JSON.stringify({
+            model,
+            messages: buildOrMessages(includeImage),
+            // Do not force response_format: json_object on openrouter/free or Gemma free endpoints,
+            // as several upstream free providers return HTTP 400 when json_object is sent.
+            // Strict schemaDirective + parseJsonRobustly enforces valid structured JSON reliably.
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
 
-      if (!resp.ok || payload?.error) {
-        const detail = payload?.error?.message || `HTTP ${resp.status}`;
-        const classified = classifyHttpError('OpenRouter Free Tier', resp.status, detail);
-        if (classified.code === 'RATE_LIMIT' || classified.code === 'UPSTREAM_ERROR') {
-          lastError = classified;
-          await new Promise((r) => setTimeout(r, 700));
-          continue;
+        const payload = (await resp.json().catch(() => null)) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          error?: { message?: string; code?: number };
+        } | null;
+
+        if (!resp.ok || payload?.error) {
+          const detail = payload?.error?.message || `HTTP ${resp.status}`;
+          console.warn(`[RUPANTARA AI] OpenRouter ${model} failed (${resp.status}):`, detail.slice(0, 200));
+          // If attaching image_url failed on a text-only model, retry this same model without image_url
+          if (includeImage && (resp.status === 400 || resp.status === 404)) {
+            continue;
+          }
+          const classified = classifyHttpError('OpenRouter Free Tier', resp.status, detail);
+          if (classified.code === 'RATE_LIMIT' || classified.code === 'UPSTREAM_ERROR') {
+            lastError = classified;
+            await new Promise((r) => setTimeout(r, 400));
+            break; // try next free model
+          }
+          throw classified;
         }
-        throw classified;
-      }
 
-      const content = payload?.choices?.[0]?.message?.content?.trim() || '';
-      if (!content) {
-        throw new AiServiceError(502, 'OpenRouter free model returned an empty response.', 'UPSTREAM_ERROR');
-      }
-      return { raw: content, modelUsed: model };
-    } catch (err) {
-      lastError = err;
-      if (err instanceof AiServiceError && (err.code === 'AUTH_ERROR' || err.code === 'QUOTA_EXCEEDED')) {
-        throw err;
+        const content = payload?.choices?.[0]?.message?.content?.trim() || '';
+        if (!content) {
+          throw new AiServiceError(502, 'OpenRouter free model returned an empty response.', 'UPSTREAM_ERROR');
+        }
+
+        // Validate JSON and required keys inside the model loop so incomplete responses fall over to the next free model
+        if (params.jsonSchema) {
+          const parsedCheck = parseJsonRobustly(content);
+          validateRequiredSchemaKeys(parsedCheck, params.jsonSchema);
+        }
+
+        return { raw: content, modelUsed: model };
+      } catch (err) {
+        lastError = err;
+        if (cfg.cloudflareConfigured) {
+          openRouterCooldownUntil = Date.now() + OPENROUTER_COOLDOWN_MS;
+        }
+        console.warn(
+          `[RUPANTARA AI] OpenRouter ${model} error:`,
+          err instanceof Error ? err.message.slice(0, 180) : String(err)
+        );
+        if (err instanceof AiServiceError && (err.code === 'AUTH_ERROR' || err.code === 'QUOTA_EXCEEDED')) {
+          throw err;
+        }
+        break;
       }
     }
   }
@@ -679,6 +810,7 @@ export async function generateStructuredJson<T>(params: {
   systemInstruction: string;
   jsonSchema: Record<string, unknown>;
   moduleVisionHint?: string;
+  preferFastModel?: boolean;
 }): Promise<{ data: T; modelUsed: string; providerUsed: 'cloudflare' | 'openrouter' }> {
   const cfg = getAiConfig();
   if (cfg.activeTextProvider === 'unconfigured') {
@@ -690,6 +822,7 @@ export async function generateStructuredJson<T>(params: {
   }
 
   const messages = params.conversation.messages.map((m) => ({ ...m }));
+  let visionDescribed = false;
 
   // If the user uploaded an image and Cloudflare is available, extract objective visual context via free vision model
   if (params.conversation.latestImage && cfg.cloudflareConfigured && messages.length > 0) {
@@ -699,6 +832,7 @@ export async function generateStructuredJson<T>(params: {
     );
     const lastIdx = messages.length - 1;
     if (visualSummary) {
+      visionDescribed = true;
       messages[lastIdx].content = `[UPLOADED IMAGE VISUAL OBSERVATION]: ${visualSummary}\n\n${messages[lastIdx].content}`;
     } else {
       messages[lastIdx].content = `[NOTE: User uploaded a reference photo, but the vision inspection step was temporarily unavailable. Acknowledge this honestly and rely on the user's text description without inventing visual details.]\n\n${messages[lastIdx].content}`;
@@ -719,6 +853,7 @@ export async function generateStructuredJson<T>(params: {
           messages,
           systemInstruction: params.systemInstruction,
           jsonSchema: params.jsonSchema,
+          preferFastModel: params.preferFastModel,
         });
         const data = parseJsonRobustly<T>(raw);
         return { data, modelUsed, providerUsed: 'cloudflare' };
@@ -727,7 +862,8 @@ export async function generateStructuredJson<T>(params: {
           messages,
           systemInstruction: params.systemInstruction,
           jsonSchema: params.jsonSchema,
-          latestImage: params.conversation.latestImage,
+          // If Cloudflare Vision already extracted visual context, send text-only so fast free text models succeed reliably
+          latestImage: visionDescribed ? undefined : params.conversation.latestImage,
         });
         const data = parseJsonRobustly<T>(raw);
         return { data, modelUsed, providerUsed: 'openrouter' };
@@ -1112,7 +1248,15 @@ async function runGeminiImageFallback(params: {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || isPlaceholder(apiKey)) return null;
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
   const model = 'gemini-2.5-flash-image';
 
   const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
@@ -1325,6 +1469,106 @@ export async function generateFluxSchnellImage(params: {
     : new AiServiceError(502, 'Cloudflare image generation failed. Please retry.', 'UPSTREAM_ERROR');
 }
 
+/**
+ * Transcribes base64 audio using Cloudflare Workers AI Whisper models
+ * (`@cf/openai/whisper-large-v3-turbo` with `@cf/openai/whisper` fallback).
+ */
+export async function transcribeAudioWithCloudflare(params: {
+  audioBase64: string;
+  languageHint?: string;
+}): Promise<{ transcript: string; modelUsed: string }> {
+  const cfg = getAiConfig();
+  if (!cfg.cloudflareConfigured) {
+    throw new AiServiceError(
+      503,
+      'Cloudflare Workers AI is not configured for audio transcription.',
+      'UNCONFIGURED'
+    );
+  }
+
+  const cleanedBase64 = params.audioBase64.trim();
+  const langCode =
+    params.languageHint === 'or-IN'
+      ? 'or'
+      : params.languageHint === 'hi-IN'
+        ? 'hi'
+        : params.languageHint === 'en-IN'
+          ? 'en'
+          : undefined;
+
+  // 1. Try @cf/openai/whisper (fast binary audio transcription verified on Cloudflare Workers AI)
+  try {
+    const baseModel = '@cf/openai/whisper';
+    const audioBytes = Buffer.from(cleanedBase64, 'base64');
+    const url = buildCloudflareRunUrl(cfg.cfAccountId, baseModel);
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.cfApiToken}`,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: audioBytes,
+      signal: AbortSignal.timeout(20000),
+    });
+
+    const payload = (await resp.json().catch(() => null)) as {
+      success?: boolean;
+      result?: { text?: string };
+      errors?: Array<{ message?: string }>;
+    } | null;
+
+    if (resp.ok && payload?.success !== false && typeof payload?.result?.text === 'string') {
+      const text = payload.result.text.trim();
+      if (text) {
+        return { transcript: text, modelUsed: baseModel };
+      }
+    }
+  } catch {
+    // Fall through to @cf/openai/whisper-large-v3-turbo
+  }
+
+  // 2. Fallback to @cf/openai/whisper-large-v3-turbo (accepts base64 audio JSON)
+  const turboModel = '@cf/openai/whisper-large-v3-turbo';
+  const url = buildCloudflareRunUrl(cfg.cfAccountId, turboModel);
+  const body: Record<string, unknown> = {
+    audio: cleanedBase64,
+    task: 'transcribe',
+  };
+  if (langCode) body.language = langCode;
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.cfApiToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  const payload = (await resp.json().catch(() => null)) as {
+    success?: boolean;
+    result?: { text?: string };
+    errors?: Array<{ message?: string }>;
+  } | null;
+
+  if (!resp.ok || payload?.success === false) {
+    const detail = extractCloudflareErrorMessage(payload, `HTTP ${resp.status}`);
+    throw classifyHttpError('Cloudflare Whisper', resp.status, detail);
+  }
+
+  const transcript = String(payload?.result?.text || '').trim();
+  if (!transcript) {
+    throw new AiServiceError(
+      422,
+      'No clear speech was detected in the audio clip. Please speak closer to the microphone and try again.',
+      'UPSTREAM_ERROR'
+    );
+  }
+
+  return { transcript, modelUsed: turboModel };
+}
+
 export function formatAiServiceError(
   error: unknown,
   fallback: string
@@ -1333,6 +1577,14 @@ export function formatAiServiceError(
     return { status: error.status, message: error.message, code: error.code };
   }
   const raw = error instanceof Error ? error.message : fallback;
-  console.error('[RUPANTARA AI ERROR]', raw.slice(0, 400));
+  const errName = error instanceof Error ? error.name : '';
+  console.error('[RUPANTARA AI ERROR]', errName, raw.slice(0, 400));
+  if (errName === 'TimeoutError' || errName === 'AbortError' || /timed out|aborted/i.test(raw)) {
+    return {
+      status: 504,
+      message: 'The AI model took too long to respond. Please try again in a moment.',
+      code: 'TIMEOUT',
+    };
+  }
   return { status: 502, message: fallback, code: 'UPSTREAM_ERROR' };
 }

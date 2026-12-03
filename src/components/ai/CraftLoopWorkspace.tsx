@@ -6,13 +6,16 @@ import {
   Info,
   Leaf,
   Loader2,
+  Maximize2,
   Plus,
   Recycle,
+  RefreshCw,
   Sparkles,
   Upload,
   Users,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { ImageLightboxModal } from '../ImageLightboxModal';
 import { AiChatPanel, type PendingImageAttachment } from './AiChatPanel';
 import type { AiChatMessage, AiModuleId, CraftLoopPlan } from '../../types';
 
@@ -63,6 +66,7 @@ export function CraftLoopWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   // Community Sustainable Project Upload state
   const [showProjectForm, setShowProjectForm] = useState(false);
@@ -128,6 +132,51 @@ export function CraftLoopWorkspace({
     }
   }
 
+  async function generateVisualForPlan(
+    targetPlan: CraftLoopPlan,
+    attachToMessageId?: string,
+    announceToast = false
+  ) {
+    const promptText =
+      (targetPlan.visualConceptPrompt && targetPlan.visualConceptPrompt.trim().length > 20
+        ? targetPlan.visualConceptPrompt.trim()
+        : `Photorealistic studio product photograph of handcrafted upcycled ${targetPlan.projectTitle} crafted from ${targetPlan.sourceMaterial} in authentic Odisha artisanal style, realistic material textures, warm natural studio lighting, clean neutral ivory background, sharp focus, no illustration, no sketch`);
+
+    setImgLoading(true);
+    setImgError(null);
+    try {
+      const res = await apiFetch<{ configured: boolean; imageDataUrl?: string; model?: string }>(
+        '/api/ai/generate-image',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: promptText,
+            imagePreference: 'Studio Product',
+            skipLlmRewrite: true,
+            allowFallback: true,
+          }),
+        }
+      );
+      if (res.imageDataUrl) {
+        setConceptImageUrl(res.imageDataUrl);
+        if (attachToMessageId) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === attachToMessageId ? { ...m, generatedImageUrl: res.imageDataUrl } : m
+            )
+          );
+        }
+        if (announceToast) {
+          showToast(`Visual concept generated via ${res.model || configuredImageModel}.`);
+        }
+      }
+    } catch (err) {
+      setImgError(err instanceof Error ? err.message : 'Visual concept generation unavailable.');
+    } finally {
+      setImgLoading(false);
+    }
+  }
+
   async function handleSendMessage(text: string, attachment?: PendingImageAttachment) {
     setError(null);
     const userMsg: AiChatMessage = {
@@ -161,17 +210,22 @@ export function CraftLoopWorkspace({
         }),
       });
 
+      const assistantId = `cl-a-${Date.now()}`;
       setPlan(res.plan);
+      setConceptImageUrl(null);
       setMessages((prev) => [
         ...prev,
         {
-          id: `cl-a-${Date.now()}`,
+          id: assistantId,
           role: 'assistant',
           text: res.reply,
           followUpSuggestions: res.followUpSuggestions || [],
           timestamp: new Date().toISOString(),
         },
       ]);
+
+      // Automatically render a photorealistic visual concept of the requested upcycled item
+      void generateVisualForPlan(res.plan, assistantId, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'CRAFTLOOP assistant failed to respond.');
     } finally {
@@ -181,29 +235,21 @@ export function CraftLoopWorkspace({
 
   async function handleGenerateConceptImage() {
     if (!plan) return;
-    setImgLoading(true);
-    setImgError(null);
-    try {
-      const res = await apiFetch<{ configured: boolean; imageDataUrl?: string; model?: string }>(
-        '/api/ai/generate-image',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            prompt: plan.visualConceptPrompt,
-            imagePreference: 'Studio Product',
-            allowFallback: true,
-          }),
-        }
-      );
-      if (res.imageDataUrl) {
-        setConceptImageUrl(res.imageDataUrl);
-        showToast(`Photorealistic upcycling visual generated via ${res.model || configuredImageModel}.`);
-      }
-    } catch (err) {
-      setImgError(err instanceof Error ? err.message : 'Visual concept generation unavailable.');
-    } finally {
-      setImgLoading(false);
-    }
+    await generateVisualForPlan(plan, undefined, true);
+  }
+
+  function handleDownloadConceptImage() {
+    if (!conceptImageUrl || !plan) return;
+    const slug = (plan.projectTitle || 'craftloop-concept')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const a = document.createElement('a');
+    a.href = conceptImageUrl;
+    a.download = `rupantara-craftloop-${slug}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }
 
   function handleExportGuide() {
@@ -389,6 +435,99 @@ export function CraftLoopWorkspace({
               </div>
             </div>
 
+            {/* Prominent Photorealistic Upcycled Product Visual */}
+            <div className="bg-[#F7F1E6] border border-[#53634A]/25 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[11px] font-mono uppercase tracking-widest text-[#53634A]">
+                    Requested Upcycled Product Visual
+                  </p>
+                  <p className="text-[11px] text-[#665D52]">
+                    Auto-generated preview ({configuredImageModel})
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {conceptImageUrl && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setLightboxOpen(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FBF8F2] border border-[#29251F]/20 text-xs font-medium text-[#29251F] hover:border-[#53634A]"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" /> View Large
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadConceptImage}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FBF8F2] border border-[#29251F]/20 text-xs font-medium text-[#29251F] hover:border-[#53634A]"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={imgLoading}
+                    onClick={() => void handleGenerateConceptImage()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#53634A] text-[#FBF8F2] text-xs font-medium hover:bg-[#3E4C37] disabled:opacity-50"
+                  >
+                    {imgLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : conceptImageUrl ? (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5" />
+                    )}
+                    {imgLoading
+                      ? 'Generating Visual...'
+                      : conceptImageUrl
+                        ? 'Regenerate Visual'
+                        : 'Generate Visual'}
+                  </button>
+                </div>
+              </div>
+
+              {imgLoading && !conceptImageUrl && (
+                <div className="h-60 bg-[#EFE7D8] border border-[#29251F]/10 flex flex-col items-center justify-center gap-2.5 text-xs text-[#665D52]">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#53634A]" />
+                  <span>Rendering photorealistic visual of &ldquo;{plan.projectTitle}&rdquo;...</span>
+                </div>
+              )}
+
+              {!imageGenerationEnabled && !conceptImageUrl && !imgLoading && (
+                <p className="text-[11px] text-[#665D52] flex items-start gap-1.5">
+                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#692C36]" />
+                  <span>{imageSetupHint}</span>
+                </p>
+              )}
+
+              {imgError && (
+                <p className="text-xs text-[#692C36] bg-[#692C36]/10 border border-[#692C36]/25 p-2.5">
+                  {imgError}
+                </p>
+              )}
+
+              {conceptImageUrl && (
+                <button
+                  type="button"
+                  onClick={() => setLightboxOpen(true)}
+                  className="block w-full group relative overflow-hidden border border-[#29251F]/15 bg-[#FBF8F2]"
+                >
+                  <img
+                    src={conceptImageUrl}
+                    alt={plan.projectTitle}
+                    className="w-full max-h-80 object-contain bg-[#FBF8F2] group-hover:scale-[1.01] transition-transform"
+                  />
+                  {imgLoading && (
+                    <div className="absolute inset-0 bg-[#29251F]/40 flex items-center justify-center text-[#FBF8F2] text-xs gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Refreshing visual concept...
+                    </div>
+                  )}
+                </button>
+              )}
+            </div>
+
             {/* 3 Upcycle Ideas */}
             <div className="space-y-2.5">
               <p className="text-xs uppercase tracking-widest text-[#665D52]">Creative Reuse Directions</p>
@@ -421,38 +560,6 @@ export function CraftLoopWorkspace({
                   ))}
                 </ol>
               </div>
-            </div>
-
-            {/* Optional Cloudflare FLUX Visual Concept */}
-            <div className="pt-4 border-t border-[#29251F]/10 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-medium text-[#29251F]">
-                  Optional Photorealistic Visual ({configuredImageModel})
-                </p>
-                <button
-                  type="button"
-                  disabled={imgLoading}
-                  onClick={() => void handleGenerateConceptImage()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#53634A] text-[#FBF8F2] text-xs font-medium hover:bg-[#3E4C37] disabled:opacity-50"
-                >
-                  {imgLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImageIcon className="w-3.5 h-3.5" />}
-                  Generate Visual Concept
-                </button>
-              </div>
-              {!imageGenerationEnabled && !conceptImageUrl && (
-                <p className="text-[11px] text-[#665D52] flex items-start gap-1.5">
-                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#692C36]" />
-                  <span>{imageSetupHint}</span>
-                </p>
-              )}
-              {imgError && <p className="text-xs text-[#692C36]">{imgError}</p>}
-              {conceptImageUrl && (
-                <img
-                  src={conceptImageUrl}
-                  alt={plan.projectTitle}
-                  className="w-full max-h-72 object-contain bg-[#F7F1E6] border border-[#29251F]/15"
-                />
-              )}
             </div>
           </div>
         )}
@@ -635,6 +742,18 @@ export function CraftLoopWorkspace({
           )}
         </div>
       </div>
+
+      <ImageLightboxModal
+        isOpen={Boolean(lightboxOpen && conceptImageUrl)}
+        imageUrl={conceptImageUrl}
+        title={plan?.projectTitle || 'CRAFTLOOP Visual Concept'}
+        subtitle={
+          plan
+            ? `Upcycled from ${plan.sourceMaterial} · ${configuredImageModel}`
+            : configuredImageModel
+        }
+        onClose={() => setLightboxOpen(false)}
+      />
     </div>
   );
 }

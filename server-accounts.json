@@ -1,0 +1,91 @@
+{
+  "version": 2,
+  "users": [
+    {
+      "id": "user-art-2039e0ee",
+      "fullName": "clay world",
+      "email": "dibya@gmail.com",
+      "role": "ARTISAN",
+      "phone": "+91 94370 00000",
+      "district": "Mayurbhanj",
+      "artisanId": "art-2039e0ee",
+      "authProvider": "credentials",
+      "isDemo": false,
+      "accountStatus": "ACTIVE",
+      "createdAt": "2026-11-30T10:00:00.000Z",
+      "passwordHash": "a87744c17c80532624d06e1e7c3363439983d5bb3c029ac7cc34845b8ab7966455f41c66a89eb46cc5f1390510a5123a78508415a705b52609f34e71dd72a9f8",
+      "passwordSalt": "1a8ee953687b69c00b556c2f52c49391"
+    },
+    {
+      "id": "user-root-admin-tamanna",
+      "fullName": "Tamanna Kalia",
+      "email": "tamannakalia745@gmail.com",
+      "role": "ADMIN",
+      "phone": "+91 98610 99000",
+      "district": "Baripada, Mayurbhanj",
+      "authProvider": "credentials",
+      "isDemo": false,
+      "accountStatus": "ACTIVE",
+      "createdAt": "2026-11-30T10:00:00.000Z",
+      "passwordHash": "4b25adb0c72477950444108a2abe6c04255cc1d62273f689dd052332561b7a3f9028d8f1fcb0b84a489c24d9619990e0917512c14318cd5a374218621630a2dc",
+      "passwordSalt": "7dd9e8b739c1f0f4707b1ed3899d4be1"
+    }
+  ],
+  "artisans": [
+    {
+      "id": "art-2039e0ee",
+      "userId": "user-art-2039e0ee",
+      "name": "clay world",
+      "studioName": "clay world",
+      "craftId": "terracotta-craft",
+      "craftSpecialty": "Terracotta and Clay Art",
+      "district": "Mayurbhanj",
+      "village": "Mayurbhanj Craft Cluster",
+      "experienceYears": 8,
+      "bio": "🏺 Clay Craft – MayurCraft\n\nDiscover the beauty of traditional clay craftsmanship from Mayurbhanj, Odisha. Our Clay Craft collection brings together cultural heritage, creativity, and modern design.\n\nFrom handmade decorative pots and planters to aesthetic home décor, artistic showpieces, and sustainable lifestyle products, every creation reflects the talent and dedication of local artisans.\n\nOur Promise: Preserving traditional art, supporting local artisans, and bringing handmade beauty into modern homes.\n\nExplore. Discover. Support Local Artisans.",
+      "story": "🏺 Clay Craft – MayurCraft\n\nDiscover the beauty of traditional clay craftsmanship from Mayurbhanj, Odisha. Our Clay Craft collection brings together cultural heritage, creativity, and modern design.\n\nFrom handmade decorative pots and planters to aesthetic home décor, artistic showpieces, and sustainable lifestyle products, every creation reflects the talent and dedication of local artisans.\n\nOur Promise: Preserving traditional art, supporting local artisans, and bringing handmade beauty into modern homes.\n\nExplore. Discover. Support Local Artisans.",
+      "image": "/src/assets/images/product_terracotta_jewellery_1795528722845.jpg",
+      "verified": true,
+      "isDemo": false,
+      "accountStatus": "ACTIVE",
+      "createdAt": "2026-11-27T07:30:25.358Z",
+      "availabilityStatus": "Available",
+      "typicalTurnaroundDays": 10,
+      "email": "dibya@gmail.com"
+    }
+  ],
+  "studentProfiles": [
+    {
+      "id": "stu-ab7572dc7473",
+      "userId": "ab7572dc-7473-43ad-8ff3-15b86fd592aa",
+      "fullName": "pakhi patra",
+      "college": "Sri maa mahila mahavidyalaya , baripada",
+      "department": "home science",
+      "yearOfStudy": "2nd Year",
+      "district": "Mayurbhanj",
+      "craftFocus": "chita printed clay pot",
+      "bio": "Student maker from Sri maa mahila mahavidyalaya , baripada crafting original handmade creations in Mayurbhanj.",
+      "story": "Creating small-batch handmade goods while studying at Sri maa mahila mahavidyalaya , baripada, retaining 100% of every sale through Rupantara’s 0% commission Campus Collective.",
+      "avatar": "/src/assets/images/campus_student_collective_crafts_1795658426760.jpg",
+      "joinedAt": "2026-12-02T05:02:35.787479+00:00",
+      "accountStatus": "ACTIVE",
+      "isDemo": false
+    },
+    {
+      "id": "stu-85b7aff28028",
+      "userId": "85b7aff2-8028-4191-9d38-0badde656e20",
+      "fullName": "pakhi mohanta",
+      "college": "Srimaa mahila mahavidyalaya , baripada",
+      "department": "home science",
+      "yearOfStudy": "2nd Year",
+      "district": "Mayurbhanj",
+      "craftFocus": "clay pot",
+      "bio": "Student maker from Srimaa mahila mahavidyalaya , baripada crafting original handmade creations in Mayurbhanj.",
+      "story": "Creating small-batch handmade goods while studying at Srimaa mahila mahavidyalaya , baripada, retaining 100% of every sale through Rupantara’s 0% commission Campus Collective.",
+      "avatar": "/src/assets/images/campus_student_collective_crafts_1795658426760.jpg",
+      "joinedAt": "2026-12-02T05:16:41.230671+00:00",
+      "accountStatus": "ACTIVE",
+      "isDemo": false
+    }
+  ]
+}

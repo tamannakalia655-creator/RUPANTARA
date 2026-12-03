@@ -7,9 +7,17 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Square,
   Volume2,
 } from 'lucide-react';
 import type { VoiceDescriptionEntry, VoiceLanguage } from '../types';
+
+type PlayerVoiceEntry = Omit<VoiceDescriptionEntry, 'audioUrl' | 'modelUsed'> & {
+  audioUrl: string | null;
+  modelUsed: string | null;
+  audioError?: string | null;
+  cached?: boolean;
+};
 
 interface ListenToCraftPlayerProps {
   targetType: 'product' | 'craft';
@@ -64,15 +72,51 @@ export function ListenToCraftPlayer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [selectedLang, setSelectedLang] = useState<VoiceLanguage | null>(null);
   const [entriesByLang, setEntriesByLang] = useState<
-    Partial<Record<VoiceLanguage, VoiceDescriptionEntry & { cached?: boolean }>>
+    Partial<Record<VoiceLanguage, PlayerVoiceEntry>>
   >({});
   const [loadingLang, setLoadingLang] = useState<VoiceLanguage | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [audioReady, setAudioReady] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [deviceSpeaking, setDeviceSpeaking] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [showScript, setShowScript] = useState(false);
+
+  const stopDeviceSpeech = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setDeviceSpeaking(false);
+  }, []);
+
+  const speakWithDeviceVoice = useCallback((text: string, lang: VoiceLanguage) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    const langCode = lang === 'or' ? 'or-IN' : lang === 'hi' ? 'hi-IN' : 'en-IN';
+    utterance.lang = langCode;
+    const voices = window.speechSynthesis.getVoices();
+    const matched =
+      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.toLowerCase())) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(langCode.slice(0, 2))) ||
+      voices.find((v) => v.lang.toLowerCase().includes('in'));
+    if (matched) utterance.voice = matched;
+    utterance.onend = () => setDeviceSpeaking(false);
+    utterance.onerror = () => setDeviceSpeaking(false);
+    setDeviceSpeaking(true);
+    window.speechSynthesis.speak(utterance);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Reset player cleanly whenever product/craft changes or admin refreshes content
   useEffect(() => {
@@ -80,6 +124,7 @@ export function ListenToCraftPlayer({
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
+    stopDeviceSpeech();
     setSelectedLang(null);
     setEntriesByLang({});
     setLoadingLang(null);
@@ -89,7 +134,7 @@ export function ListenToCraftPlayer({
     setCurrentTime(0);
     setDuration(0);
     setShowScript(false);
-  }, [targetType, targetId, contentUpdatedAt]);
+  }, [targetType, targetId, contentUpdatedAt, stopDeviceSpeech]);
 
   const activeEntry = selectedLang ? entriesByLang[selectedLang] : undefined;
 
@@ -98,6 +143,7 @@ export function ListenToCraftPlayer({
       if (audioRef.current) {
         audioRef.current.pause();
       }
+      stopDeviceSpeech();
       setIsPlaying(false);
       setCurrentTime(0);
       setDuration(0);
@@ -120,6 +166,13 @@ export function ListenToCraftPlayer({
         return;
       }
 
+      if (!forceRegenerate && existing && existing.script && !existing.audioUrl) {
+        setAudioReady(false);
+        setShowScript(true);
+        speakWithDeviceVoice(existing.script, lang);
+        return;
+      }
+
       setAudioReady(false);
       setLoadingLang(lang);
 
@@ -135,41 +188,48 @@ export function ListenToCraftPlayer({
           }),
         });
         const data = (await res.json().catch(() => ({}))) as Partial<
-          VoiceDescriptionEntry & { cached?: boolean; error?: string }
+          PlayerVoiceEntry & { error?: string }
         >;
 
-        if (!res.ok || !data.audioUrl || !data.script) {
+        if (!res.ok || !data.script) {
           throw new Error(
             data.error || 'Could not generate voice narration right now. Please try again.'
           );
         }
 
-        const entry: VoiceDescriptionEntry & { cached?: boolean } = {
+        const entry: PlayerVoiceEntry = {
           language: lang,
           script: data.script,
-          audioUrl: data.audioUrl,
-          modelUsed: data.modelUsed || 'gemini-3.8-flash-lite-tts',
+          audioUrl: data.audioUrl || null,
+          modelUsed: data.modelUsed || null,
           translationModelUsed: data.translationModelUsed,
           contentVersion: data.contentVersion || '',
           artisanNameUsed: data.artisanNameUsed || artisanLabel || 'Unassigned',
           generatedAt: data.generatedAt || new Date().toISOString(),
           customScript: data.customScript,
+          audioError: data.audioError || null,
           cached: data.cached,
         };
 
         setEntriesByLang((prev) => ({ ...prev, [lang]: entry }));
-        setAudioReady(true);
 
-        // Start playback after user explicitly selected this language (never on page load)
-        requestAnimationFrame(() => {
-          if (audioRef.current) {
-            audioRef.current.load();
-            audioRef.current
-              .play()
-              .then(() => setIsPlaying(true))
-              .catch(() => setIsPlaying(false));
-          }
-        });
+        if (entry.audioUrl) {
+          setAudioReady(true);
+          // Start playback after user explicitly selected this language (never on page load)
+          requestAnimationFrame(() => {
+            if (audioRef.current) {
+              audioRef.current.load();
+              audioRef.current
+                .play()
+                .then(() => setIsPlaying(true))
+                .catch(() => setIsPlaying(false));
+            }
+          });
+        } else {
+          setAudioReady(false);
+          setShowScript(true);
+          speakWithDeviceVoice(entry.script, lang);
+        }
       } catch (err) {
         setAudioReady(false);
         setErrorMsg(
@@ -181,7 +241,7 @@ export function ListenToCraftPlayer({
         setLoadingLang(null);
       }
     },
-    [artisanLabel, entriesByLang, targetId, targetType]
+    [artisanLabel, entriesByLang, speakWithDeviceVoice, stopDeviceSpeech, targetId, targetType]
   );
 
   function togglePlayPause() {
@@ -415,6 +475,66 @@ export function ListenToCraftPlayer({
               {activeEntry.script}
             </p>
           )}
+        </div>
+      )}
+
+      {/* Device Voice & Translated Script Fallback when Studio WAV Audio is unavailable */}
+      {activeEntry && !activeEntry.audioUrl && !loadingLang && !errorMsg && (
+        <div className="p-3.5 rounded-lg bg-[#FFFFFF] border border-[#29251F]/12 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (deviceSpeaking) {
+                    stopDeviceSpeech();
+                  } else if (selectedLang) {
+                    speakWithDeviceVoice(activeEntry.script, selectedLang);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#A64B35] text-[#FBF8F2] text-xs font-medium hover:bg-[#8A3B28] transition-colors"
+              >
+                {deviceSpeaking ? (
+                  <>
+                    <Square className="w-3 h-3 fill-current" />
+                    Stop Voice
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3.5 h-3.5" />
+                    Play {activeOption?.name} Voice
+                  </>
+                )}
+              </button>
+              <span className="text-[11px] font-medium text-[#29251F]">
+                {activeOption?.name} Guide (Device Voice)
+              </span>
+            </div>
+            {selectedLang && (
+              <button
+                type="button"
+                onClick={() => void loadAndSelectLanguage(selectedLang, true)}
+                className="text-[11px] text-[#1B3B2F] hover:text-[#A64B35] underline"
+              >
+                Retry Studio Audio
+              </button>
+            )}
+          </div>
+
+          <p className="text-xs text-[#29251F]/90 bg-[#FBF8F2] border border-[#29251F]/10 rounded-lg p-3 leading-relaxed">
+            {activeEntry.script}
+          </p>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#29251F]/8 text-[11px] text-[#665D52]">
+            <span>
+              {activeEntry.artisanNameUsed === 'Unassigned'
+                ? 'Individual artisan studio not yet assigned'
+                : `Includes artisan story: ${activeEntry.artisanNameUsed}`}
+            </span>
+            {activeEntry.audioError && (
+              <span className="text-[#8A5D12]">Studio WAV note: {activeEntry.audioError}</span>
+            )}
+          </div>
         </div>
       )}
     </section>

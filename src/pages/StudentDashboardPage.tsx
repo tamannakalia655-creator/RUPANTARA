@@ -16,7 +16,33 @@ import {
 import { useApp } from '../context/AppContext';
 import { IMAGES, PRODUCT_CATEGORIES } from '../data/seedData';
 import { SafeImage } from '../components/SafeImage';
+import {
+  deleteProductFromFirestore,
+  syncProductGalleryToFirestore,
+} from '../lib/firebase';
 import type { Order, OrderStatus, Product, ProductCategory, StudentCreatorProfile } from '../types';
+
+const CRAFT_ID_TO_CATEGORY: Record<string, ProductCategory> = {
+  'sabai-grass': 'Sabai Grass Craft',
+  'dhokra-craft': 'Dhokra Metal Craft',
+  'terracotta-craft': 'Terracotta & Clay Art',
+  'stone-carving': 'Stone Carving',
+  'cane-bamboo': 'Cane & Bamboo Craft',
+  'sal-leaf-craft': 'Sal Leaf Craft',
+  'tribal-jewellery': 'Tribal Jewellery',
+  'tassar-textiles': 'Tassar Textiles',
+  'wooden-crafts': 'Wooden Crafts',
+  'traditional-folk-art': 'Traditional Folk Art',
+  'brass-bell-metal': 'Brass & Bell Metal',
+  'lacquered-toys': 'Lacquered Toys & Local Crafts',
+};
+
+function getDefaultCategoryForCraft(craftId?: string): ProductCategory {
+  if (craftId && CRAFT_ID_TO_CATEGORY[craftId]) {
+    return CRAFT_ID_TO_CATEGORY[craftId];
+  }
+  return 'Traditional Folk Art';
+}
 
 interface StudentDashboardData {
   profile: StudentCreatorProfile;
@@ -31,7 +57,7 @@ interface StudentDashboardData {
 }
 
 export function StudentDashboardPage() {
-  const { apiFetch, showToast, refreshCatalog } = useApp();
+  const { apiFetch, showToast, refreshCatalog, crafts } = useApp();
   const [data, setData] = useState<StudentDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'listings' | 'orders' | 'profile'>('listings');
@@ -41,12 +67,14 @@ export function StudentDashboardPage() {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState('');
   const [category, setCategory] = useState<ProductCategory>('Traditional Folk Art');
+  const [craftId, setCraftId] = useState('traditional-folk-art');
   const [price, setPrice] = useState('350');
   const [stock, setStock] = useState('10');
   const [materials, setMaterials] = useState('');
   const [description, setDescription] = useState('');
   const [imagePreview, setImagePreview] = useState<string>(IMAGES.campusCollective);
   const [savingProduct, setSavingProduct] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Profile form state
   const [profName, setProfName] = useState('');
@@ -84,7 +112,9 @@ export function StudentDashboardPage() {
   function openCreateForm() {
     setEditingProductId(null);
     setName('');
-    setCategory('Traditional Folk Art');
+    const defaultCraft = crafts[0]?.id || 'traditional-folk-art';
+    setCraftId(defaultCraft);
+    setCategory(getDefaultCategoryForCraft(defaultCraft));
     setPrice('350');
     setStock('10');
     setMaterials('');
@@ -97,6 +127,7 @@ export function StudentDashboardPage() {
     setEditingProductId(prod.id);
     setName(prod.name);
     setCategory(prod.category);
+    setCraftId(prod.craftId || crafts[0]?.id || 'traditional-folk-art');
     setPrice(String(prod.price));
     setStock(String(prod.stock));
     setMaterials(prod.materials);
@@ -132,6 +163,7 @@ export function StudentDashboardPage() {
       const payload = {
         name: name.trim(),
         category,
+        craftId,
         price: Number(price),
         stock: Number(stock),
         materials: materials.trim() || 'Handmade Student Craft Materials',
@@ -139,17 +171,23 @@ export function StudentDashboardPage() {
         image: imagePreview,
       };
       if (editingProductId) {
-        await apiFetch(`/api/student/products/${editingProductId}`, {
+        const res = await apiFetch<{ product: Product }>(`/api/student/products/${editingProductId}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
-        showToast('Student product listing updated.');
+        if (res?.product) {
+          void syncProductGalleryToFirestore(res.product);
+        }
+        showToast('Student product changes saved permanently.');
       } else {
-        await apiFetch('/api/student/products', {
+        const res = await apiFetch<{ product: Product }>('/api/student/products', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        showToast('New student creation published live at 0% commission!');
+        if (res?.product) {
+          void syncProductGalleryToFirestore(res.product);
+        }
+        showToast('New student creation saved permanently & published live at 0% commission!');
       }
       setShowForm(false);
       await Promise.all([loadDashboard(), refreshCatalog()]);
@@ -160,10 +198,49 @@ export function StudentDashboardPage() {
     }
   }
 
+  async function handleStockDelta(product: Product, delta: number) {
+    const nextStock = Math.max(0, Math.min(500, product.stock + delta));
+    try {
+      const res = await apiFetch<{ product: Product }>(`/api/student/products/${product.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stock: nextStock }),
+      });
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
+      await Promise.all([loadDashboard(), refreshCatalog()]);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update stock.', 'error');
+    }
+  }
+
+  async function handleToggleOutOfStock(product: Product) {
+    const nextStock = product.stock === 0 ? 5 : 0;
+    try {
+      const res = await apiFetch<{ product: Product }>(`/api/student/products/${product.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stock: nextStock }),
+      });
+      if (res?.product) {
+        void syncProductGalleryToFirestore(res.product);
+      }
+      showToast(
+        nextStock === 0
+          ? `"${product.name}" marked Out of Stock (saved permanently).`
+          : `"${product.name}" restocked to ${nextStock} units (saved permanently).`
+      );
+      await Promise.all([loadDashboard(), refreshCatalog()]);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update stock status.', 'error');
+    }
+  }
+
   async function handleDeleteProduct(productId: string) {
     try {
       await apiFetch(`/api/student/products/${productId}`, { method: 'DELETE' });
-      showToast('Listing removed from Campus Collective.', 'info');
+      void deleteProductFromFirestore(productId);
+      setConfirmDeleteId(null);
+      showToast('Listing permanently deleted from Campus Collective.', 'info');
       await Promise.all([loadDashboard(), refreshCatalog()]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to delete listing.', 'error');
@@ -357,7 +434,7 @@ export function StudentDashboardPage() {
 
                 {/* Product Fields Column */}
                 <div className="md:col-span-8 space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-[#1C2420] mb-1">
                         Product Name *
@@ -371,6 +448,26 @@ export function StudentDashboardPage() {
                         placeholder="e.g., Hand-Painted Mayurbhanj Leaf Canvas Tote"
                         className="w-full px-3.5 py-2.5 bg-[#F8F7F4] border border-[#1B3B2F]/20 text-sm"
                       />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#1C2420] mb-1">
+                        Mayurbhanj Craft *
+                      </label>
+                      <select
+                        value={craftId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setCraftId(nextId);
+                          setCategory(getDefaultCategoryForCraft(nextId));
+                        }}
+                        className="w-full px-3.5 py-2.5 bg-[#F8F7F4] border border-[#1B3B2F]/20 text-sm"
+                      >
+                        {crafts.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-[#1C2420] mb-1">
@@ -505,17 +602,40 @@ export function StudentDashboardPage() {
                         className="w-full h-full object-cover"
                       />
                     </div>
-                    <div className="p-4 space-y-1.5">
+                    <div className="p-4 space-y-2">
                       <p className="text-[11px] uppercase tracking-wider text-[#B85A3F] font-semibold">
-                        {prod.category}
+                        {prod.craftName || crafts.find((c) => c.id === prod.craftId)?.name || prod.category}
+                        {prod.craftName && prod.craftName !== prod.category ? ` · ${prod.category}` : ''}
                       </p>
                       <h3 className="font-serif text-xl text-[#1C2420] leading-snug">{prod.name}</h3>
                       <div className="flex items-center justify-between text-xs pt-1">
                         <span className="font-semibold text-[#1C2420] text-base tabular-nums">
                           ₹{prod.price.toLocaleString('en-IN')}
                         </span>
-                        <span className="text-[#58635D] tabular-nums">Stock: {prod.stock}</span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="text-[#58635D]">Stock:</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleStockDelta(prod, -1)}
+                            className="w-6 h-6 border border-[#1B3B2F]/20 bg-[#F8F7F4] hover:border-[#B85A3F]"
+                          >
+                            −
+                          </button>
+                          <span className="font-mono tabular-nums min-w-[20px] text-center">
+                            {prod.stock}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleStockDelta(prod, 1)}
+                            className="w-6 h-6 border border-[#1B3B2F]/20 bg-[#F8F7F4] hover:border-[#B85A3F]"
+                          >
+                            +
+                          </button>
+                        </div>
                       </div>
+                      {prod.stock === 0 && (
+                        <p className="text-xs font-semibold text-[#8C2D2D]">Out of Stock</p>
+                      )}
                       <p className="text-xs text-[#1B3B2F] flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>100% payout to you (0% commission)</span>
@@ -523,23 +643,55 @@ export function StudentDashboardPage() {
                     </div>
                   </div>
 
-                  <div className="px-4 py-3 bg-[#F8F7F4] border-t border-[#1B3B2F]/10 flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openEditForm(prod)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B3B2F] hover:underline"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>Edit</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteProduct(prod.id)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#B85A3F] hover:underline"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Delete</span>
-                    </button>
+                  <div className="px-4 py-3 bg-[#F8F7F4] border-t border-[#1B3B2F]/10 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditForm(prod)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#1B3B2F] hover:underline"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleOutOfStock(prod)}
+                        className={`px-2 py-1 text-[11px] font-medium border transition-colors ${
+                          prod.stock === 0
+                            ? 'bg-[#1B3B2F] border-[#1B3B2F] text-white hover:bg-[#132A21]'
+                            : 'bg-[#8C2D2D]/8 border-[#8C2D2D]/30 text-[#8C2D2D] hover:bg-[#8C2D2D]/15'
+                        }`}
+                      >
+                        {prod.stock === 0 ? 'Restock (+5)' : 'Mark Out of Stock'}
+                      </button>
+                    </div>
+                    {confirmDeleteId === prod.id ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteProduct(prod.id)}
+                          className="px-2 py-1 bg-[#8C2D2D] text-white text-[11px] font-semibold"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-1 border border-[#1B3B2F]/20 text-[11px] text-[#58635D]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(prod.id)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#B85A3F] hover:underline"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

@@ -169,7 +169,7 @@ export function AuthPage() {
                 ? signupType === 'student'
                   ? 'Publish handmade campus creations with ₹0 listing fees and 0% commission.'
                   : 'Save AI designs, manage your wishlist, and track handcrafted orders.'
-                : 'Enter your registered email address to receive a Firebase password reset link.'}
+                : 'Enter your registered email address to receive a password reset link.'}
           </p>
         </div>
 

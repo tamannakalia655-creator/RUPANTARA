@@ -29,6 +29,7 @@ import {
   ensureSupabaseProfile,
   getSupabaseAccessToken,
   isSupabaseConfigured,
+  isSupabaseGoogleAuthEnabled,
   registerBuyerWithSupabase,
   registerStudentWithSupabase,
   sendSupabasePasswordReset,
@@ -39,6 +40,7 @@ import {
   syncCustomizationDesignToSupabase,
   syncCustomizationRequestToSupabase,
   syncOrderToSupabase,
+  syncPassportToSupabase,
   updateSupabaseProfile,
 } from '../lib/supabase';
 import type {
@@ -191,16 +193,38 @@ interface AppContextValue {
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
+const SERVER_SESSION_STORAGE_KEY = 'rupantara-server-session-token';
+
+function readSavedServerToken(): string | null {
+  try {
+    const val = window.localStorage.getItem(SERVER_SESSION_STORAGE_KEY);
+    return val && val.trim().length > 16 ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveServerToken(nextToken: string | null): void {
+  try {
+    if (nextToken && nextToken.trim()) {
+      window.localStorage.setItem(SERVER_SESSION_STORAGE_KEY, nextToken.trim());
+    } else {
+      window.localStorage.removeItem(SERVER_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  // Firebase Auth (browserLocalPersistence) + Cloud Firestore users/{uid} are the permanent source of truth;
-  // Express API Bearer token is hydrated automatically in memory from the verified Firebase ID token.
+  // Supabase Auth (primary) / Firebase Auth (Google) + verified server session token restoration.
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const manualAuthInProgressRef = useRef(false);
+  const manualServerSessionRef = useRef(false);
 
   const [crafts, setCrafts] = useState<CraftHeritage[]>(SEED_CRAFTS);
   const [motifs, setMotifs] = useState<CraftMotif[]>(SEED_MOTIFS);
@@ -256,7 +280,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (bearerToken) {
           headers.Authorization = `Bearer ${bearerToken}`;
         }
-        if (isSupabaseConfigured && !headers['X-Supabase-Access-Token']) {
+        // Only attach the Supabase JWT when using a live Supabase session (never attach a stale
+        // Supabase JWT onto a separate server-authenticated Artisan/Admin session or public call).
+        if (
+          isSupabaseConfigured &&
+          overrideToken !== null &&
+          !manualServerSessionRef.current &&
+          !headers['X-Supabase-Access-Token']
+        ) {
           const sbToken = await getSupabaseAccessToken();
           if (sbToken) {
             headers['X-Supabase-Access-Token'] = sbToken;
@@ -274,6 +305,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (
         res.status === 401 &&
         overrideToken === undefined &&
+        !manualServerSessionRef.current &&
         !url.startsWith('/api/auth/firebase-') &&
         !url.startsWith('/api/auth/supabase-')
       ) {
@@ -503,11 +535,55 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let active = true;
 
     if (isSupabaseConfigured) {
-      const unsubscribe = subscribeToSupabaseAuth((session) => {
+      let hasSupabaseSession = false;
+
+      const unsubscribeSupabase = subscribeToSupabaseAuth((session, event) => {
         void (async () => {
           if (manualAuthInProgressRef.current) return;
           if (!session || !session.user) {
+            hasSupabaseSession = false;
             if (!active) return;
+            if (manualServerSessionRef.current) {
+              setAuthReady(true);
+              return;
+            }
+            // Restore an active server-verified session (e.g., admin-provisioned artisan or root admin)
+            // by verifying the signed Bearer token directly with /api/auth/me (never trusting client state)
+            const savedServerToken = readSavedServerToken();
+            if (savedServerToken) {
+              try {
+                const meRes = await fetch('/api/auth/me', {
+                  headers: { Authorization: `Bearer ${savedServerToken}` },
+                });
+                const meData = (await meRes.json().catch(() => ({}))) as { user?: AuthUser };
+                if (active && meRes.ok && meData.user) {
+                  manualServerSessionRef.current = true;
+                  setUser(meData.user);
+                  setToken(savedServerToken);
+                  setAuthError(null);
+                  await refreshBuyerData(savedServerToken);
+                  setAuthReady(true);
+                  return;
+                }
+                saveServerToken(null);
+              } catch {
+                saveServerToken(null);
+              }
+            }
+            // Preserve active Google Sign-In (Firebase) session when no Supabase email/password session exists
+            if (auth.currentUser) {
+              try {
+                await auth.currentUser.getIdToken();
+                if (auth.currentUser) {
+                  await hydrateSessionFromFirebaseUser(auth.currentUser);
+                }
+              } catch {
+                // Keep sign-in state clear if token expired
+              } finally {
+                if (active) setAuthReady(true);
+              }
+              return;
+            }
             setUser(null);
             setToken(null);
             setMyOrders([]);
@@ -519,6 +595,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             return;
           }
 
+          // Ignore stray non-sign-in Supabase events while an explicit server-verified session is active
+          if (manualServerSessionRef.current && event !== 'SIGNED_IN') {
+            return;
+          }
+
+          hasSupabaseSession = true;
+          manualServerSessionRef.current = false;
+          saveServerToken(null);
           try {
             const ensured = await ensureSupabaseProfile(session.user).catch(() => ({
               profile: null,
@@ -544,15 +628,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         })();
       });
 
+      const unsubscribeFirebase = subscribeToAuthState((fbUser) => {
+        void (async () => {
+          if (manualAuthInProgressRef.current || hasSupabaseSession || manualServerSessionRef.current) return;
+          if (!fbUser || auth.currentUser?.uid !== fbUser.uid) {
+            return;
+          }
+          try {
+            const { profile } = await ensureUserProfileInFirestore(fbUser);
+            if (!active || !profile || auth.currentUser?.uid !== fbUser.uid) {
+              return;
+            }
+            if (profile.accountStatus === 'SUSPENDED') {
+              await signOutFirebase();
+              if (!active) return;
+              setUser(null);
+              setToken(null);
+              setAuthError('This account has been suspended by an administrator. Please contact support.');
+              setAuthReady(true);
+              return;
+            }
+            await hydrateSessionFromFirebaseUser(fbUser);
+          } catch (err) {
+            if (!active || !auth.currentUser) return;
+            const msg = err instanceof Error ? err.message : 'Unable to restore your Google session.';
+            setAuthError(msg);
+          } finally {
+            if (active) setAuthReady(true);
+          }
+        })();
+      });
+
       return () => {
         active = false;
-        unsubscribe();
+        unsubscribeSupabase();
+        unsubscribeFirebase();
       };
     }
 
     const unsubscribe = subscribeToAuthState((fbUser) => {
       void (async () => {
-        if (manualAuthInProgressRef.current) {
+        if (manualAuthInProgressRef.current || manualServerSessionRef.current) {
           return;
         }
         if (!fbUser) {
@@ -570,6 +686,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         try {
           const { profile } = await ensureUserProfileInFirestore(fbUser);
+          if (!active || !profile || auth.currentUser?.uid !== fbUser.uid) {
+            return;
+          }
           if (profile.accountStatus === 'SUSPENDED') {
             await signOutFirebase();
             if (!active) return;
@@ -581,7 +700,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           await hydrateSessionFromFirebaseUser(fbUser);
         } catch (err) {
-          if (!active) return;
+          if (!active || !auth.currentUser) return;
           const msg = err instanceof Error ? err.message : 'Unable to restore your account session.';
           setAuthError(msg);
           if (msg.toLowerCase().includes('suspended')) {
@@ -609,26 +728,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAuthError(null);
       manualAuthInProgressRef.current = true;
       try {
-        if (isSupabaseConfigured) {
-          const { session, wasRecovered } = await signInWithEmailSupabase(identifier, password);
-          const authedUser = await hydrateSessionFromSupabaseAccessToken(session.access_token);
+        try {
+          if (isSupabaseConfigured) {
+            const { session, wasRecovered } = await signInWithEmailSupabase(identifier, password);
+            manualServerSessionRef.current = false;
+            saveServerToken(null);
+            const authedUser = await hydrateSessionFromSupabaseAccessToken(session.access_token);
+            setAuthReady(true);
+            showToast(
+              wasRecovered
+                ? `Welcome back, ${authedUser.fullName}. Your profile was synced with Supabase.`
+                : `Welcome back, ${authedUser.fullName}.`
+            );
+            return authedUser;
+          }
+          const { fbUser, wasRecovered } = await signInWithEmailFirebase(identifier, password);
+          manualServerSessionRef.current = false;
+          saveServerToken(null);
+          const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
           setAuthReady(true);
           showToast(
             wasRecovered
-              ? `Welcome back, ${authedUser.fullName}. Your profile was synced with Supabase.`
+              ? `Welcome back, ${authedUser.fullName}. Your profile was restored from Firebase.`
               : `Welcome back, ${authedUser.fullName}.`
           );
           return authedUser;
+        } catch (providerErr) {
+          // Fall back to server-verified credentials (e.g., admin-provisioned artisan or platform admin credentials)
+          try {
+            const serverData = await apiFetch<{ user: AuthUser; token: string }>(
+              '/api/auth/login',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  identifier: identifier.trim().toLowerCase(),
+                  password,
+                }),
+              },
+              null
+            );
+            // Clear any prior Buyer/Admin Supabase or Firebase session so a stale JWT can never
+            // contaminate or downgrade this server-authenticated Artisan/Admin session!
+            await Promise.all([signOutSupabase(), signOutFirebase()]);
+            manualServerSessionRef.current = true;
+            saveServerToken(serverData.token);
+            setUser(serverData.user);
+            setToken(serverData.token);
+            setAuthError(null);
+            setAuthReady(true);
+            await refreshBuyerData(serverData.token);
+            showToast(`Welcome back, ${serverData.user.fullName}.`);
+            return serverData.user;
+          } catch {
+            throw providerErr;
+          }
         }
-        const { fbUser, wasRecovered } = await signInWithEmailFirebase(identifier, password);
-        const authedUser = await hydrateSessionFromFirebaseUser(fbUser);
-        setAuthReady(true);
-        showToast(
-          wasRecovered
-            ? `Welcome back, ${authedUser.fullName}. Your profile was restored from Firebase.`
-            : `Welcome back, ${authedUser.fullName}.`
-        );
-        return authedUser;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to sign in.';
         setAuthError(message);
@@ -638,7 +792,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthLoading(false);
       }
     },
-    [hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken, showToast]
+    [apiFetch, hydrateSessionFromFirebaseUser, hydrateSessionFromSupabaseAccessToken, refreshBuyerData, showToast]
   );
 
   const registerBuyer = useCallback(
@@ -648,13 +802,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       manualAuthInProgressRef.current = true;
       try {
         if (isSupabaseConfigured) {
-          const res = await registerBuyerWithSupabase(payload);
-          if (res.needsEmailConfirmation || !res.session) {
+          // 1. If server has a valid service-role key, provision an immediately confirmed Supabase Auth account
+          try {
+            const res = await fetch('/api/auth/register', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            const serverData = (await res.json().catch(() => ({}))) as {
+              user?: AuthUser;
+              token?: string;
+              supabaseSynced?: boolean;
+              fallbackToClientSupabase?: boolean;
+              error?: string;
+            };
+            if (res.ok && serverData.supabaseSynced) {
+              const { session } = await signInWithEmailSupabase(payload.email, payload.password);
+              manualServerSessionRef.current = false;
+              const authedUser = await hydrateSessionFromSupabaseAccessToken(session.access_token);
+              setAuthReady(true);
+              showToast(`Permanent account created for ${authedUser.fullName}.`);
+              return authedUser;
+            }
+            if (!res.ok && !serverData.fallbackToClientSupabase) {
+              throw new Error(serverData.error || 'Registration failed.');
+            }
+          } catch (err) {
+            if (err instanceof Error && !err.message.toLowerCase().includes('supabase auth')) {
+              if (err.message.toLowerCase().includes('already exists') || err.message.toLowerCase().includes('valid')) {
+                throw err;
+              }
+            }
+          }
+
+          // 2. Direct real Supabase Auth signUp using VITE_SUPABASE_PUBLISHABLE_KEY
+          const sbSignUp = await registerBuyerWithSupabase(payload);
+          if (sbSignUp.needsEmailConfirmation || !sbSignUp.session) {
             throw new Error(
-              'Account created in Supabase! Please confirm your email from your inbox, then sign in.'
+              'Account created in Supabase Auth! Please confirm the verification email sent to your inbox (or disable "Confirm email" in Supabase Authentication → Providers → Email) and then sign in.'
             );
           }
-          const authedUser = await hydrateSessionFromSupabaseAccessToken(res.session.access_token);
+          manualServerSessionRef.current = false;
+          const authedUser = await hydrateSessionFromSupabaseAccessToken(sbSignUp.session.access_token);
           setAuthReady(true);
           showToast(`Permanent account created for ${authedUser.fullName}.`);
           return authedUser;
@@ -694,13 +883,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       manualAuthInProgressRef.current = true;
       try {
         if (isSupabaseConfigured) {
-          const res = await registerStudentWithSupabase(payload);
-          if (res.needsEmailConfirmation || !res.session) {
+          // 1. If server has a valid service-role key, provision an immediately confirmed Supabase Auth student account
+          try {
+            const res = await fetch('/api/auth/register-student', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            const serverData = (await res.json().catch(() => ({}))) as {
+              user?: AuthUser;
+              profile?: StudentCreatorProfile;
+              token?: string;
+              supabaseSynced?: boolean;
+              fallbackToClientSupabase?: boolean;
+              error?: string;
+            };
+            if (res.ok && serverData.supabaseSynced) {
+              if (serverData.profile) {
+                const studentProfile = serverData.profile;
+                setStudentProfiles((prev) => [
+                  studentProfile,
+                  ...prev.filter((p) => p.id !== studentProfile.id),
+                ]);
+              }
+              const { session } = await signInWithEmailSupabase(payload.email, payload.password);
+              manualServerSessionRef.current = false;
+              const authedUser = await hydrateSessionFromSupabaseAccessToken(session.access_token);
+              setAuthReady(true);
+              showToast(
+                `Welcome to Rupantara Campus Collective, ${authedUser.fullName}! 0% commission active.`
+              );
+              return authedUser;
+            }
+            if (!res.ok && !serverData.fallbackToClientSupabase) {
+              throw new Error(serverData.error || 'Student registration failed.');
+            }
+          } catch (err) {
+            if (err instanceof Error && !err.message.toLowerCase().includes('supabase auth')) {
+              if (err.message.toLowerCase().includes('already exists') || err.message.toLowerCase().includes('valid') || err.message.toLowerCase().includes('college')) {
+                throw err;
+              }
+            }
+          }
+
+          // 2. Direct real Supabase Auth signUp using VITE_SUPABASE_PUBLISHABLE_KEY
+          const sbSignUp = await registerStudentWithSupabase(payload);
+          if (sbSignUp.needsEmailConfirmation || !sbSignUp.session) {
             throw new Error(
-              'Student creator account registered in Supabase! Please verify your email from your inbox, then sign in.'
+              'Student account created in Supabase Auth! Please confirm the verification email sent to your inbox (or disable "Confirm email" in Supabase Authentication → Providers → Email) and then sign in.'
             );
           }
-          const authedUser = await hydrateSessionFromSupabaseAccessToken(res.session.access_token);
+          manualServerSessionRef.current = false;
+          const authedUser = await hydrateSessionFromSupabaseAccessToken(sbSignUp.session.access_token);
           setAuthReady(true);
           showToast(
             `Welcome to Rupantara Campus Collective, ${authedUser.fullName}! 0% commission active.`
@@ -731,7 +965,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     manualAuthInProgressRef.current = true;
     try {
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && (await isSupabaseGoogleAuthEnabled())) {
         await signInWithGoogleSupabase();
         // OAuth redirects back to /login and restores via onAuthStateChange
         return user as AuthUser;
@@ -780,6 +1014,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     manualAuthInProgressRef.current = true;
+    manualServerSessionRef.current = false;
+    saveServerToken(null);
     try {
       await Promise.all([signOutSupabase(), signOutFirebase()]);
     } finally {
@@ -800,9 +1036,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateUserProfile = useCallback(
     async (payload: { fullName: string; phone: string; district: string }) => {
-      if (isSupabaseConfigured && user) {
+      if (isSupabaseConfigured && user && !manualServerSessionRef.current) {
         await updateSupabaseProfile(user.id, payload);
-      } else if (auth.currentUser && user) {
+      } else if (auth.currentUser && user && auth.currentUser.uid === user.id) {
         await updateUserProfileInFirestore(user.id, payload);
       }
       const data = await apiFetch<{ user: AuthUser }>('/api/auth/profile', {
@@ -951,7 +1187,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       buyerNotes?: string;
       passportRequested?: boolean;
     }): Promise<ArtisanCustomizationRequest> => {
-      const data = await apiFetch<{ request: ArtisanCustomizationRequest }>(
+      const data = await apiFetch<{
+        request: ArtisanCustomizationRequest;
+        passport?: CraftPassport;
+        supabaseSynced?: boolean;
+      }>(
         '/api/customization-requests',
         {
           method: 'POST',
@@ -959,8 +1199,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       );
       setMyCustomizationRequests((prev) => [data.request, ...prev]);
-      if (isSupabaseConfigured) {
+      if (data.passport) {
+        const createdPassport = data.passport;
+        setPassports((prev) => [createdPassport, ...prev.filter((p) => p.id !== createdPassport.id)]);
+      }
+      if (isSupabaseConfigured && !data.supabaseSynced) {
         void syncCustomizationRequestToSupabase(data.request);
+        if (data.passport) {
+          void syncPassportToSupabase(data.passport);
+        }
       }
       showToast(`Customization request ${data.request.requestNumber} sent to ${data.request.artisanName}.`);
       return data.request;

@@ -1,11 +1,48 @@
+import crypto from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { NotebookAudioBrief, NotebookDialogueTurn } from '../types/index.ts';
-import { generateStructuredJson } from './aiService.ts';
+import { generateStructuredJson, transcribeAudioWithCloudflare } from './aiService.ts';
 
 export const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 export const GEMINI_BRIEF_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_TTS_PODCAST_MODEL = 'gemini-3.8-flash-tts';
 export const GEMINI_TTS_SINGLE_MODEL = 'gemini-3.8-flash-lite-tts';
+
+// Key-scoped short cooldown when Gemini returns 403 PERMISSION_DENIED / API_KEY_INVALID
+// so requests immediately use the configured Cloudflare fallback without repeated 403 failures.
+let geminiAuthCooldown: { keyHash: string; until: number; message: string } | null = null;
+const GEMINI_AUTH_COOLDOWN_MS = 3 * 60 * 1000;
+
+function getCurrentGeminiKeyHash(): string {
+  const key = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!key) return '';
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
+
+function getActiveGeminiAuthCooldownMessage(): string | null {
+  if (!geminiAuthCooldown) return null;
+  if (Date.now() > geminiAuthCooldown.until) {
+    geminiAuthCooldown = null;
+    return null;
+  }
+  const currentHash = getCurrentGeminiKeyHash();
+  if (!currentHash || currentHash !== geminiAuthCooldown.keyHash) {
+    geminiAuthCooldown = null;
+    return null;
+  }
+  return geminiAuthCooldown.message;
+}
+
+function noteGeminiAuthCooldownIfApplicable(formatted: { code: string; message: string }) {
+  if (formatted.code !== 'AUTH_ERROR') return;
+  const keyHash = getCurrentGeminiKeyHash();
+  if (!keyHash) return;
+  geminiAuthCooldown = {
+    keyHash,
+    until: Date.now() + GEMINI_AUTH_COOLDOWN_MS,
+    message: formatted.message,
+  };
+}
 
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/webm',
@@ -118,17 +155,37 @@ export function formatGeminiAudioError(err: unknown, fallback = 'Gemini audio se
   status: number;
   message: string;
   code: string;
+  upstreamReason?: string;
 } {
   if (err instanceof GeminiAudioError) {
     return { status: err.status, message: err.message, code: err.code };
   }
-  const msg = err instanceof Error ? err.message : fallback;
-  const lower = msg.toLowerCase();
+  const rawMsg = err instanceof Error ? err.message : String(err || fallback);
+  const redactedMsg = rawMsg.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]');
+  let parsedDetail = '';
+  try {
+    const jsonStart = redactedMsg.indexOf('{');
+    if (jsonStart >= 0) {
+      const parsed = JSON.parse(redactedMsg.slice(jsonStart)) as {
+        error?: { status?: string; message?: string; code?: number };
+      };
+      if (parsed?.error?.message) {
+        parsedDetail = [parsed.error.status, parsed.error.message].filter(Boolean).join(': ');
+      }
+    }
+  } catch {
+    // ignore JSON parse errors
+  }
+  const diagnostic = (parsedDetail || redactedMsg).slice(0, 260);
+  console.error('[GeminiAudioService]', diagnostic);
+
+  const lower = redactedMsg.toLowerCase();
   if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
     return {
       status: 403,
       message: 'Please check your GEMINI_API_KEY in Settings > Secrets and try again.',
       code: 'AUTH_ERROR',
+      upstreamReason: diagnostic,
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429')) {
@@ -136,6 +193,7 @@ export function formatGeminiAudioError(err: unknown, fallback = 'Gemini audio se
       status: 429,
       message: 'Voice service quota is temporarily busy. Please wait a moment and retry.',
       code: 'RATE_LIMIT',
+      upstreamReason: diagnostic,
     };
   }
   if (lower.includes('unavailable') || lower.includes('503') || lower.includes('high demand') || lower.includes('overloaded')) {
@@ -143,10 +201,11 @@ export function formatGeminiAudioError(err: unknown, fallback = 'Gemini audio se
       status: 503,
       message: 'Voice synthesis service is temporarily experiencing high demand. Please wait a moment and tap Retry.',
       code: 'SERVICE_BUSY',
+      upstreamReason: diagnostic,
     };
   }
-  const safeMsg = msg.trim().startsWith('{') ? fallback : msg;
-  return { status: 502, message: safeMsg || fallback, code: 'UPSTREAM_ERROR' };
+  const safeMsg = redactedMsg.trim().startsWith('{') ? fallback : redactedMsg;
+  return { status: 502, message: safeMsg || fallback, code: 'UPSTREAM_ERROR', upstreamReason: diagnostic };
 }
 
 function isTransientGeminiError(err: unknown): boolean {
@@ -206,7 +265,6 @@ export async function transcribeAudioWithGemini(params: {
     );
   }
 
-  const ai = getGeminiClient();
   const langLabel =
     params.languageHint === 'or-IN'
       ? 'Odia (ଓଡ଼ିଆ), Hindi, or English'
@@ -214,36 +272,63 @@ export async function transcribeAudioWithGemini(params: {
         ? 'Hindi (हिन्दी), Odia, or English'
         : 'English, Odia (ଓଡ଼ିଆ), or Hindi (हिन्दी)';
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_TRANSCRIBE_MODEL,
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType,
-            data: cleanedBase64,
-          },
+  if (isGeminiAudioConfigured() && !getActiveGeminiAuthCooldownMessage()) {
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: GEMINI_TRANSCRIBE_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: cleanedBase64,
+              },
+            },
+            {
+              text: `Transcribe this audio accurately in its spoken language (${langLabel}). Preserve Odisha craft names such as Sambalpuri, Saura, Pattachitra, Bomkai, Tussar, Ikat, Dhokra, Pipili, Terracotta, and Sabai accurately. Return only the clean transcript text without timestamps or extra commentary.`,
+            },
+          ],
         },
-        {
-          text: `Transcribe this audio accurately in its spoken language (${langLabel}). Preserve Odisha craft names such as Sambalpuri, Saura, Pattachitra, Bomkai, Tussar, Ikat, Dhokra, Pipili, Terracotta, and Sabai accurately. Return only the clean transcript text without timestamps or extra commentary.`,
-        },
-      ],
-    },
-  });
+      });
 
-  const transcript = (response.text ?? '').trim();
-  if (!transcript) {
-    throw new GeminiAudioError(
-      422,
-      'No clear speech was detected in the audio clip. Please speak closer to the microphone and try again.',
-      'EMPTY_TRANSCRIPT'
-    );
+      const transcript = (response.text ?? '').trim();
+      if (!transcript) {
+        throw new GeminiAudioError(
+          422,
+          'No clear speech was detected in the audio clip. Please speak closer to the microphone and try again.',
+          'EMPTY_TRANSCRIPT'
+        );
+      }
+
+      return {
+        transcript,
+        modelUsed: GEMINI_TRANSCRIBE_MODEL,
+      };
+    } catch (err) {
+      if (err instanceof GeminiAudioError && err.code === 'EMPTY_TRANSCRIPT') {
+        throw err;
+      }
+      const formatted = formatGeminiAudioError(
+        err,
+        'Gemini transcription failed; trying Cloudflare Whisper fallback.'
+      );
+      noteGeminiAuthCooldownIfApplicable(formatted);
+    }
   }
 
-  return {
-    transcript,
-    modelUsed: GEMINI_TRANSCRIBE_MODEL,
-  };
+  // Fallback to configured Cloudflare Workers AI Whisper neural transcription
+  try {
+    return await transcribeAudioWithCloudflare({
+      audioBase64: cleanedBase64,
+      languageHint: params.languageHint,
+    });
+  } catch (cfErr) {
+    if (cfErr instanceof Error && cfErr.message.includes('No clear speech')) {
+      throw new GeminiAudioError(422, cfErr.message, 'EMPTY_TRANSCRIPT');
+    }
+    throw cfErr;
+  }
 }
 
 interface RawBriefPayload {
@@ -311,20 +396,17 @@ export async function createNotebookCraftBrief(params: {
         : 'English (clear, warm studio English)';
 
   const systemPrompt = `You are RUPANTARA's NotebookLM Craft & Customization Translator built for Odisha artisans.
-Your job is to inspect any uploaded craft / customisation design image AND/OR English product/customisation description, and translate every actionable craft detail clearly from English into authentic Odia (ଓଡ଼ିଆ) and Hindi (हिन्दी).
+Inspect any uploaded craft / customisation design image AND/OR English product/customisation description, and translate key actionable craft details clearly from English into authentic Odia (ଓଡ଼ିଆ) and Hindi (हिन्दी).
 
-Requirements:
-1. "title": Concise piece title in English (3-8 words).
-2. "englishSummary": Clear 3-5 sentence breakdown of the piece (product type, craft tradition, base fabric/material, colour palette, border/pallu/panel motif placement, and buyer customisation details). If an image is provided, accurately describe the visible colours, weave/material texture, borders, and motifs without inventing unseen claims.
-3. "odiaTranslation": Complete, accurate, warm translation of the piece & customisation instructions in authentic Odia script (ଓଡ଼ିଆ). Use clear, respectful artisanal phrasing.
-4. "hindiTranslation": Complete, accurate, warm translation of the piece & customisation instructions in Devanagari Hindi (हिन्दी).
-5. "artisanChecklistOdia": Array of 3 to 5 short, practical crafting steps or buyer customisation checks written in Odia (ଓଡ଼ିଆ).
-6. "artisanChecklistHindi": Array of 3 to 5 short, practical crafting steps or buyer customisation checks written in Hindi (हिन्दी).
-7. "spokenScript": A warm, clear 65-95 word single-narrator read-aloud explanation written strictly in ${targetLangInstruction}, suitable for text-to-speech so an artisan can listen hands-free at the loom or workbench.
-8. "notebookDialogue": A NotebookLM-style 4 to 6 turn conversational audio overview strictly in ${targetLangInstruction} between two hosts:
-   - "Ananya" (warm Odisha craft curator)
-   - "Rohan" (artisan studio coordinator)
-   They warmly walk through the customisation piece / uploaded image so the artisan clearly understands the garment/object, colours, motifs, border width, and buyer notes. Keep each turn concise (1-2 sentences, total ~90-130 words) so the spoken WAV audio stays crisp and natural.`;
+Requirements (keep every field compact and crisp so artisans can read and listen quickly):
+1. "title": Concise piece title in English (3-6 words).
+2. "englishSummary": 1-2 crisp sentences describing product type, craft, colours, motifs, and buyer customisation notes.
+3. "odiaTranslation": 1-2 clear, natural sentences in authentic Odia script (ଓଡ଼ିଆ).
+4. "hindiTranslation": 1-2 clear, natural sentences in Devanagari Hindi (हिन्दी).
+5. "artisanChecklistOdia": Array of 3 very short crafting steps (4-8 words each) in Odia (ଓଡ଼ିଆ).
+6. "artisanChecklistHindi": Array of 3 very short crafting steps (4-8 words each) in Hindi (हिन्दी).
+7. "spokenScript": A warm, concise 25-35 word read-aloud summary strictly in ${targetLangInstruction}.
+8. "notebookDialogue": A crisp 3-turn dialogue strictly in ${targetLangInstruction} between "Ananya" and "Rohan" (1 short sentence per turn).`;
 
   const userPromptText = [
     sourceTitle ? `Piece Title: ${sourceTitle}` : '',
@@ -336,82 +418,87 @@ Requirements:
     .filter(Boolean)
     .join('\n\n');
 
-  let parsed: RawBriefPayload;
+  let parsed: RawBriefPayload | null = null;
   let textModelUsed = GEMINI_BRIEF_MODEL;
+  let geminiTextError: unknown = null;
+  const activeCooldownMsg = getActiveGeminiAuthCooldownMessage();
 
-  if (isGeminiAudioConfigured()) {
-    const ai = getGeminiClient();
-    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
-    if (cleanedImageBase64 && normalizedImageMime) {
-      parts.push({
-        inlineData: {
-          mimeType: normalizedImageMime,
-          data: cleanedImageBase64,
-        },
-      });
-    }
-    parts.push({ text: userPromptText });
+  if (isGeminiAudioConfigured() && !activeCooldownMsg) {
+    try {
+      const ai = getGeminiClient();
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (cleanedImageBase64 && normalizedImageMime) {
+        parts.push({
+          inlineData: {
+            mimeType: normalizedImageMime,
+            data: cleanedImageBase64,
+          },
+        });
+      }
+      parts.push({ text: userPromptText });
 
-    const response = await ai.models.generateContent({
-      model: GEMINI_BRIEF_MODEL,
-      contents: { parts },
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            englishSummary: { type: Type.STRING },
-            odiaTranslation: { type: Type.STRING },
-            hindiTranslation: { type: Type.STRING },
-            artisanChecklistOdia: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            artisanChecklistHindi: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            spokenScript: { type: Type.STRING },
-            notebookDialogue: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  speaker: { type: Type.STRING },
-                  text: { type: Type.STRING },
+      const response = await ai.models.generateContent({
+        model: GEMINI_BRIEF_MODEL,
+        contents: { parts },
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              englishSummary: { type: Type.STRING },
+              odiaTranslation: { type: Type.STRING },
+              hindiTranslation: { type: Type.STRING },
+              artisanChecklistOdia: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              artisanChecklistHindi: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              spokenScript: { type: Type.STRING },
+              notebookDialogue: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    speaker: { type: Type.STRING },
+                    text: { type: Type.STRING },
+                  },
+                  required: ['speaker', 'text'],
                 },
-                required: ['speaker', 'text'],
               },
             },
+            required: [
+              'title',
+              'englishSummary',
+              'odiaTranslation',
+              'hindiTranslation',
+              'artisanChecklistOdia',
+              'artisanChecklistHindi',
+              'spokenScript',
+              'notebookDialogue',
+            ],
           },
-          required: [
-            'title',
-            'englishSummary',
-            'odiaTranslation',
-            'hindiTranslation',
-            'artisanChecklistOdia',
-            'artisanChecklistHindi',
-            'spokenScript',
-            'notebookDialogue',
-          ],
         },
-      },
-    });
+      });
 
-    const jsonText = (response.text ?? '').trim();
-    try {
+      const jsonText = (response.text ?? '').trim();
       parsed = JSON.parse(jsonText) as RawBriefPayload;
-    } catch {
-      throw new GeminiAudioError(
-        502,
-        'Received an unexpected format while translating the craft brief. Please try again.',
-        'INVALID_JSON'
+    } catch (err) {
+      geminiTextError = err;
+      const formatted = formatGeminiAudioError(
+        err,
+        'Gemini brief generation failed; falling back to OpenRouter/Cloudflare.'
       );
+      noteGeminiAuthCooldownIfApplicable(formatted);
     }
-  } else {
-    // Fallback to configured OpenRouter / Cloudflare text provider for written translation
+  }
+
+  if (!parsed) {
+    // Fallback to configured Cloudflare / OpenRouter text provider for written translation
     const fallbackRes = await generateStructuredJson<RawBriefPayload>({
       conversation: {
         messages: [
@@ -481,9 +568,18 @@ Requirements:
   let audioModelUsed: string | null = null;
   let audioError: string | null = null;
 
+  const geminiTextFormatted = geminiTextError
+    ? formatGeminiAudioError(geminiTextError, 'Gemini service failed.')
+    : null;
+  const cooldownMsgAfterText = getActiveGeminiAuthCooldownMessage();
+
   if (!isGeminiAudioConfigured()) {
     audioError =
       'Written Odia & Hindi translations are ready. Add GEMINI_API_KEY in Settings > Secrets to generate spoken NotebookLM WAV audio.';
+  } else if (cooldownMsgAfterText) {
+    audioError = cooldownMsgAfterText;
+  } else if (geminiTextFormatted && geminiTextFormatted.code === 'AUTH_ERROR') {
+    audioError = geminiTextFormatted.message;
   } else {
     try {
       const ttsResult = await synthesizeNotebookAudio({
@@ -499,6 +595,7 @@ Requirements:
         ttsErr,
         'Spoken audio synthesis failed, but your Odia and Hindi translations are ready below.'
       );
+      noteGeminiAuthCooldownIfApplicable(formatted);
       audioError = formatted.message;
     }
   }
@@ -649,7 +746,7 @@ async function translateCraftNarration(params: {
   const { language, englishFactsScript, itemTitle, strictRetry } = params;
 
   if (language === 'en') {
-    if (!isGeminiAudioConfigured()) {
+    if (!isGeminiAudioConfigured() || getActiveGeminiAuthCooldownMessage()) {
       return { script: englishFactsScript, modelUsed: 'grounded-template' };
     }
     try {
@@ -679,7 +776,8 @@ ${englishFactsScript}`,
       if (polished.length >= 40) {
         return { script: polished, modelUsed: GEMINI_BRIEF_MODEL };
       }
-    } catch {
+    } catch (err) {
+      noteGeminiAuthCooldownIfApplicable(formatGeminiAudioError(err, 'Gemini English polish skipped.'));
       // Fall back to the grounded English script directly before TTS
     }
     return { script: englishFactsScript, modelUsed: 'grounded-template' };
@@ -707,20 +805,27 @@ STRICT RULES:
 VERIFIED ENGLISH FACTS:
 ${englishFactsScript}`;
 
-  if (isGeminiAudioConfigured()) {
-    const ai = getGeminiClient();
-    const response = await ai.models.generateContent({
-      model: GEMINI_BRIEF_MODEL,
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-    const text = (response.text ?? '').replace(/[*#_`]/g, '').trim();
-    return { script: text, modelUsed: GEMINI_BRIEF_MODEL };
+  if (isGeminiAudioConfigured() && !getActiveGeminiAuthCooldownMessage()) {
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: GEMINI_BRIEF_MODEL,
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      });
+      const text = (response.text ?? '').replace(/[*#_`]/g, '').trim();
+      if (text.length >= 20) {
+        return { script: text, modelUsed: GEMINI_BRIEF_MODEL };
+      }
+    } catch (err) {
+      noteGeminiAuthCooldownIfApplicable(formatGeminiAudioError(err, 'Gemini translation fallback.'));
+    }
   }
 
-  // Fallback to configured free text provider if Gemini key is missing (TTS will still require GEMINI_API_KEY)
+  // Fallback to configured Cloudflare / OpenRouter text provider
   const fallback = await generateStructuredJson<{ narration: string }>({
     conversation: { messages: [{ role: 'user', content: prompt }] },
     systemInstruction: `Return JSON with a single field "narration" containing natural spoken ${langName} script.`,
+    preferFastModel: true,
     jsonSchema: {
       type: 'object',
       properties: { narration: { type: 'string' } },
@@ -735,8 +840,9 @@ ${englishFactsScript}`;
 
 /**
  * Generates an authentic, grounded spoken voice description in English ('en'), Odia ('or'),
- * or Hindi ('hi') using gemini-4-hydrogen for translation and gemini-3.8-flash-lite-tts
- * for real WAV audio synthesis.
+ * or Hindi ('hi'). Always returns the real translated script; synthesizes studio WAV audio
+ * via Gemini TTS when GEMINI_API_KEY has service access, or returns audioError cleanly so
+ * the player can offer device voice playback without failing with HTTP 403.
  */
 export async function generateCraftVoiceDescription(params: {
   language: 'en' | 'or' | 'hi';
@@ -745,18 +851,11 @@ export async function generateCraftVoiceDescription(params: {
   itemTitle: string;
 }): Promise<{
   script: string;
-  wavBuffer: Buffer;
-  modelUsed: string;
+  wavBuffer: Buffer | null;
+  modelUsed: string | null;
   translationModelUsed: string;
+  audioError: string | null;
 }> {
-  if (!isGeminiAudioConfigured()) {
-    throw new GeminiAudioError(
-      503,
-      'Voice description audio requires GEMINI_API_KEY to be configured on the server.',
-      'MISSING_KEY'
-    );
-  }
-
   const language = params.language;
   const override = String(params.customScriptOverride || '').trim();
   let finalScript = override;
@@ -823,80 +922,118 @@ export async function generateCraftVoiceDescription(params: {
     );
   }
 
+  if (!isGeminiAudioConfigured()) {
+    return {
+      script: finalScript,
+      wavBuffer: null,
+      modelUsed: null,
+      translationModelUsed,
+      audioError:
+        'Add GEMINI_API_KEY in Settings > Secrets for studio WAV audio. Device voice playback is ready below.',
+    };
+  }
+
+  const cooldownMsg = getActiveGeminiAuthCooldownMessage();
+  if (cooldownMsg) {
+    return {
+      script: finalScript,
+      wavBuffer: null,
+      modelUsed: null,
+      translationModelUsed,
+      audioError: cooldownMsg,
+    };
+  }
+
   const styleByLang: Record<'en' | 'or' | 'hi', string> = {
     en: 'Warm, articulate, respectful cultural heritage museum narrator in clear English',
     or: 'Warm, natural, clear Odia narrator speaking authentic, fluent Odia with gentle cultural storytelling tone',
     hi: 'Warm, natural, clear Hindi narrator speaking authentic, fluent Hindi with gentle cultural storytelling tone',
   };
 
-  const ai = getGeminiClient();
-  const synthesizeWithModel = async (ttsModel: string) =>
-    withTransientRetry(
-      () =>
-        ai.models.generateContent({
-          model: ttsModel,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: finalScript,
-                  speechMetadata: {
-                    style: styleByLang[language],
+  try {
+    const ai = getGeminiClient();
+    const synthesizeWithModel = async (ttsModel: string) =>
+      withTransientRetry(
+        () =>
+          ai.models.generateContent({
+            model: ttsModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: finalScript,
+                    speechMetadata: {
+                      style: styleByLang[language],
+                    },
                   },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Kore' },
                 },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Kore' },
               },
             },
-          },
-        }),
-      2
-    );
+          }),
+        2
+      );
 
-  let usedTtsModel: string = GEMINI_TTS_SINGLE_MODEL;
-  let response;
-  try {
-    response = await synthesizeWithModel(GEMINI_TTS_SINGLE_MODEL);
-  } catch (err) {
-    if (isTransientGeminiError(err)) {
-      usedTtsModel = GEMINI_TTS_PODCAST_MODEL;
-      response = await synthesizeWithModel(GEMINI_TTS_PODCAST_MODEL);
-    } else {
-      throw err;
+    let usedTtsModel: string = GEMINI_TTS_SINGLE_MODEL;
+    let response;
+    try {
+      response = await synthesizeWithModel(GEMINI_TTS_SINGLE_MODEL);
+    } catch (err) {
+      if (isTransientGeminiError(err)) {
+        usedTtsModel = GEMINI_TTS_PODCAST_MODEL;
+        response = await synthesizeWithModel(GEMINI_TTS_PODCAST_MODEL);
+      } else {
+        throw err;
+      }
     }
-  }
 
-  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!base64Audio) {
-    throw new GeminiAudioError(
-      502,
-      'Speech synthesis did not return audio data. Please retry.',
-      'EMPTY_AUDIO'
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      throw new GeminiAudioError(
+        502,
+        'Speech synthesis did not return audio data. Please retry.',
+        'EMPTY_AUDIO'
+      );
+    }
+
+    const wavBuffer = Buffer.from(base64Audio, 'base64');
+    // Unary gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts returns a complete RIFF WAV file (>44 bytes)
+    if (wavBuffer.length <= 128 || wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
+      throw new GeminiAudioError(
+        502,
+        'Speech synthesis returned an invalid or empty WAV audio stream. Please retry.',
+        'INVALID_WAV'
+      );
+    }
+
+    return {
+      script: finalScript,
+      wavBuffer,
+      modelUsed: usedTtsModel,
+      translationModelUsed,
+      audioError: null,
+    };
+  } catch (ttsErr) {
+    const formatted = formatGeminiAudioError(
+      ttsErr,
+      'Studio WAV audio synthesis is temporarily unavailable. Device voice playback is ready below.'
     );
+    noteGeminiAuthCooldownIfApplicable(formatted);
+    return {
+      script: finalScript,
+      wavBuffer: null,
+      modelUsed: null,
+      translationModelUsed,
+      audioError: formatted.message,
+    };
   }
-
-  const wavBuffer = Buffer.from(base64Audio, 'base64');
-  // Unary gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts returns a complete RIFF WAV file (>44 bytes)
-  if (wavBuffer.length <= 128 || wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
-    throw new GeminiAudioError(
-      502,
-      'Speech synthesis returned an invalid or empty WAV audio stream. Please retry.',
-      'INVALID_WAV'
-    );
-  }
-
-  return {
-    script: finalScript,
-    wavBuffer,
-    modelUsed: usedTtsModel,
-    translationModelUsed,
-  };
 }
 
